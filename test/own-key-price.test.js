@@ -231,6 +231,39 @@ t.test('OpenRouter\'s reported cost is read only from OpenRouter, and two answer
     assert.strictEqual(addUsage({ input: 1 }, { input: 1, reported_usd: 0.2 }).reported_usd, undefined);
 });
 
+// The run's receipt shows the price its cost was worked out on, never the network's marked-up card for that provider:
+// with a 50 % markup and an owner override on OpenAI, an answer on a person's OpenAI key was shown at those prices.
+t.test('an own-key run\'s receipt shows the price of the run\'s cost, not the network\'s marked-up one', async () => {
+    const { createReceipts } = require('../server/exchange/receipts');
+    const receipts = createReceipts({ db: h.db });
+    const openai = await h.registry.getProvider('openai');
+    await h.registry.upsertProvider({ ...openai, metadata: { ...(openai.metadata || {}), markup_percent: 50 } }, { origin: 'admin' });
+    await h.registry.upsertModel({ provider_key: 'openai', model_key: 'listed', type: 'chat', status: 'active', cost: { in_per_mtok: 1000, out_per_mtok: 0 }, metadata: { owner_override: { cost: { in_per_mtok: 4000 } } } });
+    assert.strictEqual((await h.pool.rateCardsFor('openai', 'listed')).in.unit_price_usd, 6000, 'the network\'s own card is marked up');
+    try {
+        // A model AI_PRICING_JSON prices ($2000 a million in): the receipt's price is that, and its cost is 100 tokens at it.
+        await addKey('hal', 'openai', 'listed');
+        let r = await ownRun('hal');
+        assert.strictEqual(r.body.run.status, 'succeeded', r.text.slice(0, 600));
+        let receipt = await receipts.forRun(r.body.run.id);
+        assert.ok(receipt, 'the run has a receipt');
+        assert.strictEqual(receipt.offer.provider, `byo:self:${people.hal}:openai`, 'answered on hal\'s own key');
+        assert.deepStrictEqual(receipt.price, { in_per_mtok: 2000, out_per_mtok: 0, cached_per_mtok: 200, source: 'urn:openvibe:ai:unverified:pricing' });
+        assert.ok(near(receipt.cost_usd, receipt.usage.tokens_in * receipt.price.in_per_mtok / 1e6), `cost ${receipt.cost_usd} is its tokens at its price`);
+        assert.ok(near(receipt.cost_usd, 0.2));
+        // A model AI_PRICING_JSON does not price costs the run 0: the receipt names no price, not the catalog's marked-up one.
+        await addKey('hal', 'openai', 'cat-model');
+        r = await ownRun('hal');
+        assert.strictEqual(r.body.run.status, 'succeeded', r.text.slice(0, 600));
+        receipt = await receipts.forRun(r.body.run.id);
+        assert.deepStrictEqual(receipt.price, { in_per_mtok: null, out_per_mtok: null, cached_per_mtok: null, source: 'urn:openvibe:ai:unverified:unpriced' });
+        assert.strictEqual(receipt.cost_usd, 0);
+    } finally {
+        await h.registry.upsertProvider(openai, { origin: 'admin' });
+        await h.registry.upsertModel({ provider_key: 'openai', model_key: 'listed', type: 'chat', status: 'active', cost: { in_per_mtok: 1000, out_per_mtok: 0 }, metadata: {} });
+    }
+});
+
 t.test('shutdown', async () => { if (h) await h.stop(); });
 
 t.run();

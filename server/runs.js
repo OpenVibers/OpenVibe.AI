@@ -1461,16 +1461,19 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         try {
             const answerProvider = provider || row.provider_key || null;
             const answerModel = model || row.model_key || null;
-            // A person's own key is metered under byo:<owner>:<subject>: the offer that answered is their key's
-            // provider, and the price is that provider's list price (they pay it themselves, at no fee here).
+            // A person's own key is metered under byo:<owner>:<subject>: the offer that answered is their key's provider.
             const byok = Boolean(answerProvider && String(answerProvider).startsWith('byo:'));
             const credentialProvider = byok ? answeredKeyProvider(explain) : null;
-            let cards = answerProvider && pool ? await pool.rateCardsFor(answerProvider, answerModel) : null;
-            if (!cards && byok && credentialProvider && pool) cards = await pool.rateCardsFor(credentialProvider, answerModel);
-            const prices = cards ? {
-                in: cards.in.unit_price_usd, out: cards.out.unit_price_usd, cached: cards.cached.unit_price_usd,
-                source: cards.in.source,
-            } : null;
+            // Its price is the one the run's cost was worked out on (pool.ownKeyRunPrice: AI_PRICING_JSON as typed), not
+            // the network's card for that provider, which carries the network's markup and the owner's override (12-24).
+            // A model AI_PRICING_JSON does not price, and the person's own machine, cost the run 0: no price is shown.
+            let prices = null;
+            if (byok) {
+                if (pool && typeof pool.ownKeyRunPrice === 'function' && credentialProvider !== 'link') prices = pool.ownKeyRunPrice(answerProvider, answerModel);
+            } else {
+                const cards = answerProvider && pool ? await pool.rateCardsFor(answerProvider, answerModel) : null;
+                if (cards) prices = { in: cards.in.unit_price_usd, out: cards.out.unit_price_usd, cached: cards.cached.unit_price_usd, source: cards.in.source };
+            }
             const label = await privacyLabelFor({ provider: answerProvider, explain });
             const paidBy = (payer && payer.paid_by) || 'openvibe_key';
             const feeRate = paidBy === 'openvibe_key' ? Number((config.usage && config.usage.feeRate) || 0) : 0;
