@@ -2754,6 +2754,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             const asked = inOrder ? { ...route, capability: route.capability || operation, pinned: owned.choices } : route;
             let { order } = await candidates(asked, features, operation, ctx);
             if (inOrder) order = require('./order').orderedSubset(order, owned.choices);
+            // The ranking below drops a model that cannot do this job (hardNeeds: its context window, vision, tools, ...)
+            // before the loop sees it, pinned route or not: such a model is no one that can take the run.
+            const able = [];
+            for (const c of order) {
+                if (c.provider !== 'stub' && hardNeeds((await describeCandidate(c)).caps, task).length) continue;
+                able.push(c);
+            }
+            order = able;
             const rules = ownerSettings ? await ownerSettings.getRules().catch(() => null) : null;
             return await canTakeRun(order, { route, operation, req, ctx, features, latencyClass, rules, freeSources, ceiling });
         };
@@ -2772,6 +2780,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     const out = await community.execute({ route, operation, req, ctx, measure: quick, elseAnswers: personWaits ? networkCanAnswer : null });
                     if (out) return out;
                 } catch (err) {
+                    // A Stop ends the run here: the network is never asked after it.
+                    if ((err && err.code === 'run.cancelled') || (ctx.signal && ctx.signal.aborted)) throw new AiError(409, 'run.cancelled', 'run was cancelled');
                     const why = String((err && (err.detail || err.message)) || err).slice(0, 300);
                     tried.push({ provider: 'community', error: why });
                     log.warn(`[ai] community ${operation} failed, falling back to the network: ${why}`);

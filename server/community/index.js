@@ -449,7 +449,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     /** Low-level: one chat completion on the person's machine (through Bot), or on a registered endpoint (through the
      *  egress guard), as its owner. */
     async function dispatch(offer, model, messages, { maxTokens = 512, temperature = null, tools = null, timeoutMs = 60000, requestId = null, signal = null } = {}) {
-        // The caller's own signal (the first-answer cut) ends the call too, beside its timeout.
+        // The caller's own signal (the run's Stop, and the first-answer cut) ends the call too, beside its timeout.
         const ends = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(Math.max(5000, timeoutMs) + 10000)]) : AbortSignal.timeout(Math.max(5000, timeoutMs) + 10000));
         if (offer.kind === 'endpoint') {
             try {
@@ -844,17 +844,23 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         // passes elseAnswers only then, and it is asked again when the limit is reached; unknown is no). The machine's
         // answer comes whole, not streamed, so the limit bounds the answer itself. `measure` is the router's quick route.
         const limit = typeof elseAnswers === 'function' && slowOffers.slow('community', chosen.key) && slowOffers.limit() < timeoutMs ? slowOffers.limit() : 0;
-        const cut = limit ? firstAnswerCut(limit, null, elseAnswers) : null;
+        // The run's own Stop (ctx.signal) ends the call too, and is never read as the cut: cut.fired is our timer alone.
+        const stop = ctx.signal || null;
+        const cancelled = () => new AiError(409, 'run.cancelled', 'run was cancelled');
+        const cut = limit ? firstAnswerCut(limit, stop, elseAnswers) : null;
         try {
+            if (stop && stop.aborted) throw cancelled();
             // The hold prices an affordable output cap (session onRoute); dispatching past it would spend
             // tokens the requester never held for (AI#960 review). The route's own cap wins when present.
             const affordable = routed && Number(routed.maxTokens) > 0 ? Math.trunc(Number(routed.maxTokens)) : null;
             answer = await dispatch(chosen.offer, chosen.model, messages, {
                 maxTokens: Math.max(1, Math.min(Number(req.maxTokens) || 1024, 32768, affordable == null ? Infinity : affordable)),
                 temperature: req.temperature == null ? null : Number(req.temperature),
-                tools, timeoutMs, requestId, signal: cut ? cut.signal : null,
+                tools, timeoutMs, requestId, signal: cut ? cut.signal : stop,
             });
             cut?.clear();
+            // An answer that arrives after Stop is dropped: nothing measured, marked, earned or charged.
+            if (stop && stop.aborted) throw cancelled();
             // The machine's latency is its answer's arrival, measured before any of AI's own bookkeeping: the
             // endpoint health write below and the spot re-run on a peer are never billed into its samples.
             latencyMs = clock.now() - t0;
@@ -863,6 +869,8 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         } catch (err) {
             cut?.clear();
             routed?.finishUsage?.(null);
+            // Stop, whatever the call ended with: no health mark and no sample, and the router asks no one after it.
+            if (stop && stop.aborted) throw cancelled();
             // Our own cut, not the machine failing: no health mark, nothing earned or charged, and the network answers.
             // It counts as "never" in the measure, as a timeout does.
             if (cut && cut.fired) {

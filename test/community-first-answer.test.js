@@ -2,7 +2,8 @@
 // Community machines get the same first-answer limit as network offers (#1083's next step): a person who waits is not
 // kept on a machine measured slow while the network can take the run. Scaled down: the machine answers in 0.8 s, the
 // limit is 0.3 s, a quick network provider answers at once. The machine keeps its whole time for a background run and
-// when the network cannot answer; a late answer of a cut machine is never recorded; a Stop during the cut asks no one.
+// when the network cannot answer, or when no network model can do the job (its context window too small); a late answer
+// of a cut machine is never recorded; a Stop asks no one, and a machine answer that arrives after Stop is dropped.
 const assert = require('assert');
 const { boot, request, token, suite, seamServer, ALL } = require('./helpers');
 const { createCommunity } = require('../server/community');
@@ -12,6 +13,9 @@ const admin = token('live', ALL);
 const owner = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const machine = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
 const ANSWER_MS = 800;
+let answerMs = ANSWER_MS;   // how long the machine takes to answer the person's prompt
+let ignoreStop = false;     // a machine that answers whatever its call's signal says: at once after an abort
+let onPrompt = null;        // called when the person's prompt reaches the machine
 let h, real, quick, route;
 const seen = [];   // each prompt the machine got: { signal, aborted, answered }
 
@@ -26,16 +30,22 @@ const machines = { enabled: true, chat: async (req) => {
     if (said.includes('canary-ok')) return { text: 'canary-ok', model: req.model, usage: { input: 1, output: 1 } };
     const one = { aborted: false, answered: false };
     seen.push(one);
+    if (onPrompt) onPrompt();
     await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => { one.answered = true; resolve(); }, ANSWER_MS);
-        req.signal.addEventListener('abort', () => { one.aborted = true; clearTimeout(timer); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); }, { once: true });
+        const timer = setTimeout(() => { one.answered = true; resolve(); }, answerMs);
+        req.signal.addEventListener('abort', () => {
+            one.aborted = true;
+            if (ignoreStop) { clearTimeout(timer); setImmediate(() => { one.answered = true; resolve(); }); return; }
+            clearTimeout(timer);
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        }, { once: true });
     });
     return { text: 'from a slow machine', model: req.model, usage: { input: 10, output: 5 } };
 } };
 
-async function ask(runId, { latencyClass = 'interactive', signal } = {}) {
+async function ask(runId, { latencyClass = 'interactive', signal, content = 'hello' } = {}) {
     const t0 = Date.now();
-    const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content: 'hello' }], maxTokens: 20 },
+    const out = await h.pool.execute(route, 'chat', { messages: [{ role: 'user', content }], maxTokens: 20 },
         { routeKey: route.key, latencyClass, communityOptIn: true, communityFree: true, runId, ...(signal ? { signal } : {}) });
     return { ms: Date.now() - t0, provider: out.provider, tried: out.tried || [] };
 }
@@ -90,6 +100,40 @@ t.test('a background run keeps the machine and its whole time', async () => {
     assert.strictEqual(await usageOf('bg-1'), 1);
 });
 
+t.test('context-edge: the network counts only a model that can do the job (1535/1536/1537 tokens of window)', async () => {
+    // One 4095-character user message and no system: 1024 tokens of prompt plus 512 for the answer (task.js min_context)
+    // needs a window of 1536. A 1535-token model is dropped by the ranking, so it is no one to cut the machine for.
+    const content = 'x'.repeat(4095);
+    const pin = async (primary) => {
+        const v = await request(h.base, 'POST', '/api/v1/routes/default.chat/versions', { tok: admin, body: { primary, timeout_ms: 2000 } });
+        assert.strictEqual(v.status, 201, v.text);
+        route = await h.registry.resolveRoute('default.chat');
+    };
+    await pin({ provider: 'quick', model: 'quick-sim' });
+    try {
+        for (const [window, expected] of [[1535, 'community'], [1536, 'quick'], [1537, 'quick']]) {
+            await h.registry.upsertModel({ provider_key: 'quick', model_key: 'quick-sim', type: 'chat', status: 'active', context_window: window }, { actor: 'test' });
+            const calls = quick.calls;
+            const r = await ask(`edge-${window}`, { content });
+            if (expected === 'community') {
+                assert.match(r.provider, /^community:/, `window ${window}: ${JSON.stringify(r.tried)}`);
+                assert.ok(r.ms >= ANSWER_MS - 50, `window ${window}: the machine kept its whole time, ${r.ms} ms`);
+                assert.strictEqual(seen.at(-1).aborted, false, `window ${window}: the machine was not cut`);
+                assert.strictEqual(quick.calls, calls);
+                assert.strictEqual(await usageOf(`edge-${window}`), 1);
+            } else {
+                assert.strictEqual(r.provider, 'quick', `window ${window}: ${JSON.stringify(r.tried)}`);
+                assert.strictEqual(seen.at(-1).aborted, true, `window ${window}: the machine was cut`);
+                assert.strictEqual(quick.calls, calls + 1);
+                assert.strictEqual(await usageOf(`edge-${window}`), 0);
+            }
+        }
+    } finally {
+        await h.registry.upsertModel({ provider_key: 'quick', model_key: 'quick-sim', type: 'chat', status: 'active', context_window: 8192 }, { actor: 'test' });
+        await pin({ provider: 'quick' });
+    }
+});
+
 t.test('a Stop during the cut attempt ends the run and asks no network model', async () => {
     const calls = quick.calls;
     const stop = new AbortController();
@@ -97,6 +141,35 @@ t.test('a Stop during the cut attempt ends the run and asks no network model', a
     await assert.rejects(() => ask('stop-1', { signal: stop.signal }), (err) => err.code === 'run.cancelled');
     assert.strictEqual(quick.calls, calls, 'no network model was asked after Stop');
     assert.strictEqual(await usageOf('stop-1'), 0);
+});
+
+t.test('stop-before-limit: a Stop before the limit is passed to the machine; its answer after Stop is dropped', async () => {
+    // Stop 50 ms into the call to the machine, which would answer at 200 ms, and does (ignoring its signal) right after
+    // the Stop: either way before the 300 ms cut. Timed from the prompt's arrival, not the run's start (canaries first).
+    answerMs = 200;
+    ignoreStop = true;
+    const stop = new AbortController();
+    try {
+        const calls = quick.calls;
+        onPrompt = () => setTimeout(() => stop.abort(), 50);
+        await assert.rejects(() => ask('stop-2', { signal: stop.signal }), (err) => err.code === 'run.cancelled');
+        assert.strictEqual(seen.at(-1).aborted, true, 'the Stop reached the call to the machine');
+        assert.strictEqual(seen.at(-1).answered, true, 'the machine did answer, after Stop');
+        assert.strictEqual(quick.calls, calls, 'no network model was asked after Stop');
+        assert.strictEqual(await usageOf('stop-2'), 0, 'an answer after Stop earns and charges nothing');
+        // The same call without Stop: the machine answers once, inside the limit.
+        onPrompt = null;
+        answerMs = 50;
+        const r = await ask('stop-3');
+        assert.match(r.provider, /^community:/, JSON.stringify(r.tried));
+        assert.strictEqual(seen.at(-1).aborted, false);
+        assert.strictEqual(quick.calls, calls);
+        assert.strictEqual(await usageOf('stop-3'), 1);
+    } finally {
+        answerMs = ANSWER_MS;
+        ignoreStop = false;
+        onPrompt = null;
+    }
 });
 
 t.test('measured slow, but the network cannot take the run: the machine keeps its whole time and answers', async () => {
