@@ -794,6 +794,74 @@ t.test('a video named by attachment or Media URL that its person deletes later: 
     } finally { await h.stop(); await media.close(); await seam.close(); }
 });
 
+t.test('the recheck asks Media itself, not Cloudflare\'s copy, and takes Media\'s hand-off to its storage for a yes', async () => {
+    const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS';
+    const ATTACHMENT = 'att_video_0002';
+    const listen = async (handler) => {
+        const server = nodeHttp.createServer(handler);
+        await new Promise((r) => server.listen(0, '127.0.0.1', r));
+        return { url: 'http://127.0.0.1:' + server.address().port, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }) };
+    };
+    // Object storage: the URL Media hands out is presigned for GET, so a HEAD on it is refused.
+    const storage = await listen((req, res) => {
+        if (req.method !== 'GET') { res.writeHead(403, { 'Content-Type': 'application/xml' }); res.end('<Error><Code>SignatureDoesNotMatch</Code></Error>'); return; }
+        res.writeHead(200, { 'Content-Type': 'video/mp4' }); res.end(FIXTURE);
+    });
+    // OpenVibe.Media itself (the internal origin): `attachment` is what it says about the attachment now.
+    let attachment = 'there'; const asked = [];
+    const answer = (req, res, { edge }) => {
+        if (req.url === '/v/vod_0002') { res.writeHead(302, { Location: storage.url + '/b2/vod_0002.mp4?X-Amz-Signature=abc' }); res.end(); return; }
+        if (req.url === '/v/vod_elsewhere') { res.writeHead(302, { Location: 'https://elsewhere.test/vod.mp4' }); res.end(); return; }
+        if (req.url === '/a/' + ATTACHMENT + '/video.mp4' && (edge || attachment === 'there')) { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'public, max-age=31536000, immutable' }); res.end(FIXTURE); return; }
+        res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{}');
+    };
+    const media = await listen((req, res) => { asked.push('media ' + req.method + ' ' + req.url); answer(req, res, { edge: false }); });
+    // Cloudflare in front of the public origin: it still holds the attachment's year-long copy (the purge is not confirmed yet).
+    const edge = await listen((req, res) => { asked.push('edge ' + req.method + ' ' + req.url); answer(req, res, { edge: true }); });
+    const seam = await modelSeam();
+    const h = await service({ tools: fakeTools({ duration: 30, cuts: [5] }), media, seam, env: { OV_MEDIA_URL: edge.url, AI_MEDIA_STORAGE_HOSTS: '127.0.0.1' } });
+    const asPerson = token('live', ALL, { extra: { on_behalf_of: PERSON } });
+    const obo = { type: 'user', id: PERSON };
+    const whole = async (id) => request(h.base, 'GET', '/api/v1/video-analyses/' + id, { tok });
+    try {
+        const ids = {};
+        for (const [name, body] of Object.entries({
+            attachment: { attachment_id: ATTACHMENT, depth: 'quick', on_behalf_of: obo },
+            offloaded: { url: edge.url + '/v/vod_0002', depth: 'quick', on_behalf_of: obo },
+        })) {
+            const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body });
+            assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+            ids[name] = created.body.video_analysis.id;
+            assert.strictEqual((await waitFor(h.base, ids[name])).status, 'succeeded', name);
+        }
+
+        // A recording Media has moved to object storage is still there: Media answers the HEAD with its 302 to a
+        // GET-presigned URL, and the storage's refusal of a HEAD is not Media's "no".
+        asked.length = 0;
+        const offloaded = await whole(ids.offloaded);
+        assert.strictEqual(offloaded.status, 200, offloaded.text.slice(0, 200));
+        assert.strictEqual(offloaded.body.video_analysis.withheld, false, 'a video Media still hands out keeps its report: ' + asked.join(', '));
+        assert.ok(offloaded.body.video_analysis.report && offloaded.body.video_analysis.report.summary);
+        assert.ok(asked.includes('media HEAD /v/vod_0002'), 'Media itself is asked: ' + asked.join(', '));
+        assert.ok(!asked.some((x) => x.startsWith('edge ')), 'never the edge: ' + asked.join(', '));
+
+        // The person deletes the attachment. Media says 404; Cloudflare's copy still answers 200 until the purge lands.
+        attachment = 'gone'; asked.length = 0;
+        const gone = await whole(ids.attachment);
+        assert.strictEqual(gone.status, 200, gone.text.slice(0, 200));
+        assert.strictEqual(gone.body.video_analysis.withheld, true, 'Media\'s answer, not the edge\'s: ' + asked.join(', '));
+        assert.strictEqual(gone.body.video_analysis.report, null);
+        const run = await request(h.base, 'GET', '/api/v1/runs/' + ids.attachment, { tok: asPerson });
+        assert.strictEqual(run.body.run.output, null, 'the run holds back its output too');
+        assert.ok(asked.includes('media HEAD /a/' + ATTACHMENT + '/video.mp4') && !asked.some((x) => x.startsWith('edge ')), asked.join(', '));
+
+        // A Media redirect to a host that is neither Media nor its storage is no answer: an error, never a "yes".
+        const source = createSource({ config: { media: { publicUrl: edge.url, internalUrl: media.url, storageHosts: ['127.0.0.1'] } } });
+        await assert.rejects(source.stillThere({ url: edge.url + '/v/vod_elsewhere' }), (err) => err.status === 503);
+        assert.strictEqual(await source.stillThere({ url: edge.url + '/v/vod_0002' }), true);
+    } finally { await h.stop(); await media.close(); await edge.close(); await storage.close(); await seam.close(); }
+});
+
 t.test('a host without ffprobe, and a video it cannot read: the run says why', async () => {
     const media = await mediaServer();
     const seam = await modelSeam();

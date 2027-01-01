@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const { AiError } = require('../util');
+const { hostAllowed } = require('../fetcher');
 
 const MEDIA_ID = /^med_[0-9A-HJKMNP-TV-Z]{26}$/;
 
@@ -130,9 +131,23 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
     }
 
     /**
+     * The same Media address on the internal origin when one is configured. openvibe.media sits behind Cloudflare,
+     * which keeps an attachment's bytes for a year (`public, immutable`) until Media's purge is confirmed: Media's
+     * own answer is asked for, never the edge's copy of an answer from before the delete.
+     */
+    function askedOfMedia(url) {
+        if (!internalOrigin) return url;
+        const u = new URL(url);
+        return u.origin === publicOrigin ? internalOrigin + u.pathname + u.search : url;
+    }
+
+    /**
      * Does Media still serve the attachment or the Media URL this input named? Asked now, with a HEAD on the same
-     * address the run read: a person may delete the attachment after the analysis. Media's 401, 403, 404 or 410 is a
-     * "no" (false); a Media that does not answer, or answers anything else, is an error, never a "yes".
+     * address the run read (on Media's internal origin when there is one): a person may delete the attachment after
+     * the analysis. Media's 401, 403, 404 or 410 is a "no" (false). A redirect to another Media address is followed;
+     * one to Media's object storage (config media.storageHosts) is Media handing the bytes out, a "yes": that store's
+     * URL is presigned for GET, so a HEAD there is refused and says nothing about the video. A Media that does not
+     * answer, or answers anything else, is an error, never a "yes".
      */
     async function stillThere(input, { timeoutMs = cfg.checkTimeoutMs || 10000 } = {}) {
         let url;
@@ -142,12 +157,23 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
             url = String(input.url);
             if (!isMediaUrl(url)) return false;
         } else throw new AiError(500, 'media.unavailable', 'this input names no attachment and no Media URL');
-        let res;
-        try { res = await fetchImpl(url, { method: 'HEAD', signal: AbortSignal.timeout(timeoutMs) }); }
-        catch (err) { throw new AiError(503, 'media.unavailable', 'OpenVibe.Media did not answer: ' + (err && err.name === 'TimeoutError' ? 'timeout' : (err && err.message) || 'error')); }
-        if ([401, 403, 404, 410].includes(res.status)) return false;
-        if (res.ok) return true;
-        throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status);
+        const signal = AbortSignal.timeout(timeoutMs);
+        let target = askedOfMedia(url);
+        for (let hop = 0; hop < 5; hop++) {
+            let res;
+            try { res = await fetchImpl(target, { method: 'HEAD', redirect: 'manual', signal }); }
+            catch (err) { throw new AiError(503, 'media.unavailable', 'OpenVibe.Media did not answer: ' + (err && err.name === 'TimeoutError' ? 'timeout' : (err && err.message) || 'error')); }
+            if ([401, 403, 404, 410].includes(res.status)) return false;
+            if (res.ok) return true;
+            const location = res.status >= 300 && res.status < 400 && res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : null;
+            if (!location) throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status);
+            let next;
+            try { next = new URL(location, target); } catch { throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status + ' to an address that is not one'); }
+            if (isMediaUrl(next.toString())) { target = askedOfMedia(next.toString()); continue; }
+            if (hostAllowed(next.hostname, media.storageHosts || [])) return true;
+            throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status + ' to an address that is not Media\'s');
+        }
+        throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered with too many redirects');
     }
 
     /**
