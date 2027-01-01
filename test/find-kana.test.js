@@ -178,6 +178,20 @@ const PAGES = {
     }
     ok('count-position: a count is no model number before a price, after one or with none, in either script');
 
+    // model-before-size-label: a counter word a colon and a value follow labels a field, so the number before it is still the
+    // model's (Sonic Boots 2 サイズ: 26cm is a Sonic Boots 2 in size 26cm); a real count beside it is still taken out.
+    for (const [text, want] of [
+        ['Sonic Boots 3 / Sonic Boots 2 サイズ: 26cm', true], ['Sonic Boots 3 / Sonic Boots 2 (サイズ: 26cm)', true],
+        ['ソニック ブーツ 3 / ソニック ブーツ 2 サイズ：26cm', true], ['Sonic Boots 3 / Sonic Boots 2 カラー: 黒', true],
+        ['ソニック ブーツ 3 / ソニック ブーツ 2 種類: A', true],
+        ['ソニック ブーツ 3 / ソニック ブーツ（2色）', false], ['ソニック ブーツ 3 / ソニック ブーツ 2色 カラー: 黒', false],
+        ['ソニック ブーツ 3 / ソニック ブーツ ¥1,000（2色） サイズ: 26cm', false], ['ソニック ブーツ 3 / ソニック ブーツ 2 サイズ:', false],
+    ]) {
+        assert.equal(found('Sonic Boots 2', text), want, `model-before-size-label: ${text}`);
+        assert.equal(namedBy('Sonic Boots 2', '', text), want, `model-before-size-label: the link given, ${text}`);
+    }
+    ok('model-before-size-label: a number before a field label with a colon and value is the model number, a count beside it is none');
+
     // ── A whole find over recorded pages and a recorded model ──
     let answer = null;
     const fetchImpl = async (url) => {
