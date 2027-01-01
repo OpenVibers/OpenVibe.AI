@@ -255,8 +255,11 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         // failure of either is that transaction's: the database rolls both back together, so it is never swallowed here
         // (a rolled-back charge with a committed end would leave the key charged nothing). A retryable one (40001/40P01)
         // runs the whole end again; one that outlasts every attempt leaves the charge owed on the row (keepCutOff).
+        // A row that is gone (the monitor was deleted after the tick cut the run off: its hold was given back, so the delete
+        // went through) changes nothing: the answer was confirmed while the row was running, and it is charged on the usage
+        // row by its id all the same. Only a row still running is left to its end.
         const chargeCutOff = async (still) => {
-            if (!hold || !(cost > 0) || confirmed !== 'won' || !still || still.status === 'running') return null;
+            if (!hold || !(cost > 0) || confirmed !== 'won' || (still && still.status === 'running')) return null;
             const took = await keys.cutOffCharge(hold.ref, { cost_usd: cost });
             if (took == null) return null;
             await db.prepare('UPDATE search_monitor_runs SET cost_usd = ?, hold = NULL WHERE id = ?').run(usd(took), runId);
@@ -267,10 +270,18 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         // nothing). A run still running, or still holding, is left as is. The marker is the only record left of what the
         // key owes, so its write is a transaction of its own that the database runs again on 40001/40P01 (MARK_RETRIES);
         // one that never commits is reported as an error (that charge is then lost, and the log says which) and gives false.
+        // A run whose row is gone (its monitor deleted after the cut-off) keeps the charge outside it, in
+        // search_monitor_owed, which the delete does not reach; the tick charges it there the same way.
         const keepCutOff = async () => {
             if (!hold || !(cost > 0) || confirmed !== 'won') return true;
             const marker = JSON.stringify({ ...refNow(), cost_usd: usd(cost), cut_off_owed: true });
-            return db.tx(() => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status <> 'running' AND hold IS NULL").run(marker, runId), { retries: MARK_RETRIES })
+            return db.tx(async () => {
+                const row = await db.prepare('SELECT id FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
+                if (row) return db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status <> 'running' AND hold IS NULL").run(marker, runId);
+                if (hold.ref.free) return null;   // a free hold is never charged
+                return db.prepare('INSERT INTO search_monitor_owed (usage_id, key_id, cost_usd, monitor_id, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (usage_id) DO NOTHING')
+                    .run(String(hold.ref.id), String(hold.ref.key_id), usd(cost), m.id, runId, iso(now()));
+            }, { retries: MARK_RETRIES })
                 .then(() => true, (e) => {
                     const said = `[monitors] charge ${m.id} run ${runId} after its cut-off could not be kept for the tick: $${usd(cost)} on usage ${hold.ref.id} is not charged: ${e && e.message}`;
                     if (typeof log.error === 'function') log.error(said); else log.warn(said);
@@ -519,8 +530,29 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         };
         await pages("status = 'running' AND started_at < ?", [iso(before)]);
         await pages("status <> 'running' AND hold IS NOT NULL", []);
+        if (!monitorId) await chargeOwed();
         if (closed) log.warn(`[monitors] closed ${closed} run(s) cut off by a restart`);
         return { closed, kept };
+    }
+
+    /** Charges a run left owed after its monitor was deleted (runIt's keepCutOff: search_monitor_owed), each on its usage
+     *  row by its id, once (one charged already, or gone with its key, moves nothing), and then drops the record; one that
+     *  fails stays for the next round. Every page is read. */
+    async function chargeOwed() {
+        if (!keys) return;
+        for (let after = ''; ;) {
+            const rows = await db.prepare(`SELECT usage_id FROM search_monitor_owed WHERE usage_id > ? ORDER BY usage_id LIMIT ${PAGE}`).all(after);
+            for (const x of rows) {
+                await db.tx(async () => {
+                    const o = await db.prepare('SELECT usage_id, key_id, cost_usd, monitor_id, run_id FROM search_monitor_owed WHERE usage_id = ? FOR UPDATE SKIP LOCKED').get(x.usage_id);
+                    if (!o) return;
+                    await keys.cutOffCharge({ id: o.usage_id, key_id: o.key_id, free: false }, { cost_usd: Number(o.cost_usd) });
+                    await db.prepare('DELETE FROM search_monitor_owed WHERE usage_id = ?').run(o.usage_id);
+                }).catch((e) => log.warn(`[monitors] owed charge on usage ${x.usage_id}: ${e && e.message}`));
+            }
+            if (rows.length < PAGE) return;
+            after = rows[rows.length - 1].usage_id;
+        }
     }
 
     /** The due monitors, each taken (its next time moved on first, so one run never happens twice), then run. */

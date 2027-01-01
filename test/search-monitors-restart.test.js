@@ -262,10 +262,13 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // no answer was confirmed on: that late answer charges nothing, whatever its writes did. Which came first is
         // settled on the run's row (the confirm takes only a running row), never by a clock, so a skewed clock changes nothing.
         const ownerR = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';   // an owner of its own, below its monitor limit
-        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failConfirm = false, afterCost = false, inLate = false, stall = false, failCharge = 0, failMarker = 0 } = {}) => {
+        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failConfirm = false, afterCost = false, inLate = false, stall = false, failCharge = 0, failMarker = 0, remove = false } = {}) => {
             const keyR = await keyFor(ownerR);
             const tickProc = boot();
-            let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false, costKnown = false, stalled = null;
+            let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false, costKnown = false, stalled = null, removed = null;
+            // remove: right after the tick, the other process deletes the monitor (the run's row goes with it), before the
+            // run learns what its answer cost.
+            const removeThere = async () => { if (remove) removed = await tickProc.remove(ownerR, monR.id).catch((e) => ({ refused: e.message })); };
             // The other process's tick reads its own clock: the same millisecond as the answer (skew 0), or one that runs
             // behind it or ahead of it. What happened first is never read from a clock, so it charges the same either way.
             const tickThere = async () => { at += skew; try { await tickProc.tick(); } finally { at -= skew; } };
@@ -323,11 +326,12 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                     if (stall) at += STALE_MS + 1000;
                     ticked++;
                     await tickThere();
+                    await removeThere();
                     if (stall) stalled = await monthOf(keyR.id);
                 })().then(y, n) } });
                 return a;
             };
-            const slow = { search: async () => { at += STALE_MS + 5000; if (beforeAnswer) { ticked++; await tickThere(); } return paid(); } };
+            const slow = { search: async () => { at += STALE_MS + 5000; if (beforeAnswer) { ticked++; await tickThere(); await removeThere(); } return paid(); } };
             // Inside the run's first resume, once it has read the hold reserved: the tick, run to its end (from outside a
             // transaction the run holds it waits for it, so it finishes before the run's end starts), then the handle.
             const kr = duringResume ? { ...k, resume: async (ref) => {
@@ -349,7 +353,8 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             assert.equal(ticked, 1, `${name}: the other process's tick ran`);
             await boot().tick();
             const row = await runOf(run.id);
-            return { row: [row.status, row.error, Number(row.cost_usd), row.hold], money: await monthOf(keyR.id), events: sent.length - before, stalled, markerTries, reported };
+            const owedLeft = (await db.prepare('SELECT count(*)::int AS n FROM search_monitor_owed').get()).n;
+            return { row: row ? [row.status, row.error, Number(row.cost_usd), row.hold] : null, money: await monthOf(keyR.id), events: sent.length - before, stalled, markerTries, reported, removed, owedLeft };
         };
         for (const [name, opts, spent] of [
             ['Unsaved-cost race lanterns', { failSave: true }, 0.02],
@@ -387,12 +392,26 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             // A tick before the answer still charges nothing, whatever that write would do.
             ['Stalled owed-marker-retried lanterns', { stall: true, failCharge: Infinity, failMarker: 1 }, 0.02],
             ['Stalled pre-answer owed-marker lanterns', { beforeAnswer: true, failCharge: Infinity, failMarker: Infinity }, 0],
+            // delete-after-confirmed-cutoff (review of 922d8a5a): right after that tick the monitor is deleted (the cut-off
+            // gave its hold back, so the delete goes through, and the run's row goes with it) before the run prices its
+            // answer. The answer was confirmed before the cut-off: $0.02, once, charged on the usage row by its id. That
+            // charge never written, what the key owes is kept outside the deleted row, and the tick charges it: $0.02,
+            // once. A delete after a tick that came before the answer: $0.
+            ['Stalled deleted lanterns', { stall: true, remove: true }, 0.02],
+            ['Stalled deleted charge-never-written lanterns', { stall: true, remove: true, failCharge: Infinity }, 0.02],
+            ['Deleted pre-answer lanterns', { beforeAnswer: true, remove: true }, 0],
+            ['Deleted pre-answer charge-never-written lanterns', { beforeAnswer: true, remove: true, failCharge: Infinity }, 0],
         ]) {
             const r = await costRace(name, opts);
             assert.deepEqual(r.reported, [], `${name}: nothing reported lost`);
             if (opts.failMarker === 1) assert.equal(r.markerTries, 2, `${name}: the owed charge's write ran again once`);
             if (opts.stall) assert.deepEqual(r.stalled, { spent: 0, reserved: 0 }, `${name}: a worker gone past the timeout holds nothing`);
             assert.ok(near(r.money.spent, spent) && near(r.money.reserved, 0), `${name}: $${spent} once, nothing held: ${JSON.stringify(r.money)}`);
+            assert.equal(r.owedLeft, 0, `${name}: nothing is left owed`);
+            if (opts.remove) {
+                assert.deepEqual([r.removed, r.row, r.events], [{ id: r.removed && r.removed.id, removed: true }, null, 0], `${name}: deleted, its run with it, nothing sent: ${JSON.stringify(r)}`);
+                continue;
+            }
             // PostgreSQL's tick skips a row the run holds locked, so there the run's own end may take it (ok, one event).
             if (opts.duringResume && db.store !== 'pglite' && r.row[0] === 'ok') {
                 assert.deepEqual([r.row, r.events], [['ok', null, spent, null], 1], `${name}: ended by the run: ${JSON.stringify(r)}`);
