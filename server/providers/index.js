@@ -322,6 +322,9 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     // A usage limit stops the key: once its date has passed, one call at a time (whichever model makes it) learns
     // whether the key works again.
     const limitProbeKey = (key) => `${key}\0limit`;
+    // One pause as a probe saw it: a later failure writes a new count (and a reopened pause a new opening and retry
+    // time), so a success closes only the episode its call was sent to try, not one that opened while it was on its way.
+    const episodeOf = (c) => [c.opened_at, c.retry_at, c.consecutive_failures].map((v) => Number(v) || 0).join('\0');
     function releaseProbe(holder) {
         if (holder.key) { probesInFlight.delete(holder.key); holder.key = null; }
         if (holder.limit) { probesInFlight.delete(holder.limit); holder.limit = null; }
@@ -872,7 +875,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         return { stale: !(await claimCurrentKey(key, current)), current };
     }
 
-    async function recordSuccess(key, model = '', { stamp, sentAt = null, sentStamp } = {}) {
+    async function recordSuccess(key, model = '', { stamp, sentStamp, seen = null } = {}) {
         const modelKey = String(model || '');
         // An answer to a call sent with a key that has since been replaced is not the current key's answer: no circuit
         // is closed and no last_success_at is written for it (Setup reports it per key, server/api/setup.js). A key
@@ -881,10 +884,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         if (late.stale) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
         const current = late.current;
         const row = await getCircuit.get(key, modelKey);
-        const sent = sentAt == null ? null : Number(sentAt);
-        // A call sent before the provider said the account cannot pay (or its usage limit) answered late: it says nothing
-        // about now, so the pause stays as it is and the owner is not told again when the next call reopens it.
-        if (row && row.state === 'open' && row.failure_class === 'balance' && sent != null && Number(row.opened_at) > sent) {
+        // `seen` is what this call was sent to probe (skipReason): model → the episode of its pause. A pause it did not
+        // see opened while it was on its way (even in the same millisecond it was sent, or between the check and the
+        // send): a call sent before the provider said the account cannot pay (or its usage limit) answered late. It says
+        // nothing about now, so the pause stays as it is and the owner is not told again when the next call reopens it.
+        const probed = (c) => Boolean(seen && seen[c.model_key || ''] === episodeOf(c));
+        if (row && row.state === 'open' && row.failure_class === 'balance' && !probed(row)) {
             countAnswer(key, modelKey, false);
             return;
         }
@@ -897,11 +902,11 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             last_error: prev.last_error || null, last_success_at: clock.now(), last_failure_at: prev.last_failure_at || null, notified_at: null,
         });
         if (!landed) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
-        // The key answered, so a usage limit or an empty account it named on another of its models is over too (sent
-        // after that pause opened).
+        // The key answered, so a usage limit or an empty account it named on another of its models is over too: only the
+        // pause this call was sent to probe, and only while it is still that episode.
         for (const other of await listCircuits.all(key)) {
             if ((other.model_key || '') === modelKey || other.state !== 'open' || !accountLimit(other)) continue;
-            if (sent != null && Number(other.opened_at) > sent) continue;
+            if (!probed(other)) continue;
             await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(other.consecutive_failures) || 0, model: other.model_key || '', by: modelKey } });
             await putCircuit.run({
                 provider_key: key, model_key: other.model_key || '', state: 'closed', failure_class: null, consecutive_failures: 0,
@@ -2165,7 +2170,13 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             if (circuits.some((v) => v.state === 'half_open' && accountLimit(v))) {
                 const limit = limitProbeKey(p.key);
                 if (probesInFlight.has(limit)) return 'provider_paused';
-                if (probeHolder && !readOnly) { probesInFlight.add(limit); probeHolder.limit = limit; }
+                if (probeHolder && !readOnly) {
+                    probesInFlight.add(limit);
+                    probeHolder.limit = limit;
+                    // The pauses this call tries: its success closes these episodes, nothing that opens meanwhile.
+                    probeHolder.seen = { ...(probeHolder.seen || {}) };
+                    for (const v of circuits) if (v.state === 'half_open' && accountLimit(v)) probeHolder.seen[v.model_key || ''] = episodeOf(v);
+                }
             }
         }
         // During a legacy probe, the provider stays reserved even as it gains its
@@ -2184,6 +2195,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
         // A health-row transition did not grant us the new circuit's reservation.
         if (current.key !== observed.key) return 'circuit_open';
+        probeHolder.seen = { ...(probeHolder.seen || {}), [String(model || '')]: episodeOf(again) };
         return null;
     }
 
@@ -3546,7 +3558,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         : await costOnTier({ providerKey: c.provider, model: pricedModel(result), usage: result.usage || usage, tier: ranOn, p });
                     const cost = priced.cost;
                     statFor(c.provider).ok++;
-                    await recordSuccess(c.provider, model, { sentAt: started, sentStamp: sentStamps.get(a) });
+                    await recordSuccess(c.provider, model, { sentStamp: sentStamps.get(a), seen: probeHolder.seen });
                     // The adapter's earlier call on another model (its retry answered): its own row, at its own price.
                     await logEarlier(result);
                     if (ctx.logRequest && !physicalOffer) {

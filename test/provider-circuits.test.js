@@ -175,6 +175,77 @@ t.test('the topped-up key answers on its other model and frees both; a refusal t
     } finally { await h.stop(); await seam.close(); await other.close(); }
 });
 
+t.test('older-success-same-ms: a call sent before the empty account was heard, in the same millisecond, lifts no pause; the probe after it does', async () => {
+    // The clock stands still, so the late answer and the 402 carry the same time: only the pause a call was sent to
+    // probe may close on its success (AI#1294 review).
+    const empty = new Set();
+    let holdNext = false, release = null;
+    const seam = await seamServer(async (body) => {
+        if (holdNext) {
+            holdNext = false;
+            await new Promise((r) => { release = r; });
+            return { text: `late ${body.model}`, model: body.model, usage: { input: 1, output: 1 } };
+        }
+        if (empty.has(body.model)) return { status: 402, body: fixtures.deepseek_balance.body };
+        return { text: `from ${body.model}`, model: body.model, usage: { input: 3, output: 2 } };
+    });
+    const other = await seamServer(() => ({ text: 'from other', model: 'model-c', usage: { input: 3, output: 2 } }));
+    let now = 1762400000000;
+    const h = await boot({ clock: { now: () => now }, ownerNotify: async () => true, env: {
+        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5', AI_BREAKER_EXHAUSTED_COOLDOWN_MS: '900000',
+    } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    const held = async (pending) => {
+        while (!release) await new Promise((res) => setImmediate(res));
+        const go = release;
+        release = null;
+        return () => { go(); return pending; };
+    };
+    try {
+        await provider(h, { key: 'seam', base_url: seam.url });
+        await provider(h, { key: 'other', base_url: other.url });
+        await model(h, 'seam', 'model-a');
+        await model(h, 'seam', 'model-b');
+        await model(h, 'other', 'model-c');
+        const aFirst = await route(h, { provider: 'seam', model: 'model-a' }, [{ provider: 'other', model: 'model-c' }]);
+        const bFirst = await route(h, { provider: 'seam', model: 'model-b' }, [{ provider: 'other', model: 'model-c' }]);
+
+        // B is on its way; A hears the empty account in the same millisecond; then B answers.
+        empty.add('model-a');
+        holdNext = true;
+        const finishB = await held(ask(h, bFirst));
+        assert.strictEqual((await ask(h, aFirst)).provider, 'other');
+        assert.strictEqual((await h.pool.health('seam', 'model-a')).state, 'open');
+        assert.strictEqual((await finishB()).provider, 'seam', 'the late call still delivers its answer');
+        assert.strictEqual((await h.pool.health('seam', 'model-a')).state, 'open', 'an answer sent before the 402 does not lift it');
+        const calls = seam.calls;
+        assert.strictEqual((await ask(h, aFirst)).provider, 'other');
+        const skip = await ask(h, bFirst);
+        assert.strictEqual(skip.provider, 'other');
+        assert.strictEqual(skip.explain.attempts.find((x) => x.model === 'model-b').error, 'exhausted', 'the key stays paused for its other model');
+        assert.strictEqual(seam.calls, calls, 'the empty account is not called during its 15 minutes');
+
+        // After the cooldown B is the probe of A's pause: its answer closes it.
+        empty.clear();
+        now += 900001;
+        const back = await ask(h, bFirst);
+        assert.deepStrictEqual([back.provider, back.model], ['seam', 'model-b']);
+        assert.strictEqual((await h.pool.health('seam', 'model-a')).state, 'closed', 'the probe answered, so the account is not empty');
+
+        // The same on one model: an A call on its way when another A call hears the 402 in the same millisecond.
+        holdNext = true;
+        const finishA = await held(ask(h, aFirst));
+        empty.add('model-a');
+        assert.strictEqual((await ask(h, aFirst)).provider, 'other');
+        assert.strictEqual((await finishA()).provider, 'seam');
+        assert.strictEqual((await h.pool.health('seam', 'model-a')).state, 'open', 'its own late answer does not lift it either');
+        empty.clear();
+        now += 900001;
+        assert.strictEqual((await ask(h, aFirst)).provider, 'seam');
+        assert.strictEqual((await h.pool.health('seam', 'model-a')).state, 'closed', 'its own probe closes it');
+    } finally { await h.stop(); await seam.close(); await other.close(); }
+});
+
 t.test('a run of transient failures opens for 30 s, doubles on a failed probe, and closes on success', async () => {
     let failing = true;
     const seam = await seamServer(() => failing ? { status: 503, body: { error: { message: 'overloaded' } } } : { text: 'back', model: 'm', usage: { input: 2, output: 1 } });
