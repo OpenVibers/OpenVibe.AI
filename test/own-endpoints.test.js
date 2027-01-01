@@ -1386,6 +1386,65 @@ t.test('a start cut off by a restart is picked up: its rent is linked, or with n
     } finally { await h.stop(); await billing.close(); }
 });
 
+/** A start a restart cut off after the rent: claimed, held and rented, but the row never learnt its rent. */
+async function cutAfterRent(billing) {
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    await h.db.prepare('DELETE FROM credit_settle_queue').run();
+    await setGpus(h, { cap: '50000000000', idle: 1 });
+    const id = (await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } })).body.endpoint.id;
+    await h.ownEndpoints.tick();
+    await h.db.prepare('UPDATE own_endpoints SET instance_id = NULL, updated_at = ? WHERE id = ?').run(new Date(now).toISOString(), id);
+    const rent = (await liveRents(h, id))[0];
+    assert.ok(rent, 'the rent runs');
+    return { h, m, id, rent };
+}
+
+t.test('a start cut off by a restart whose rent turns ready before recovery: the rent is linked, reached, and its seconds settle', async () => {
+    const billing = await fakeBilling();
+    const { h, m, id, rent } = await cutAfterRent(billing);
+    try {
+        // the provisioner sees the rent ready a minute later, long before recoverStart's ten minutes
+        now += 60_000;
+        await h.gpus.tick();
+        const row = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(row.status, 'running');
+        assert.strictEqual(row.instance_id, rent.id, 'ready links the rent it reports');
+        const proxied = await request(h.base, 'POST', `/api/v1/own-endpoints/${id}/v1/chat/completions`, { tok: userToken(), body: { model: id, messages: [{ role: 'user', content: 'hello' }] } });
+        assert.strictEqual(proxied.status, 200, proxied.text);
+        assert.strictEqual(m.chat.length, 1, 'the owner reaches their GPU');
+        // idle past its minute: given back, and the person pays the seconds it ran
+        now += 61_000;
+        await h.gpus.tick();
+        const done = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(done.status, 'stopped');
+        const settled = [...billing.settlements.values()];
+        assert.strictEqual(settled.length, 1, 'the hold was settled, not released');
+        assert.ok(BigInt(settled[0].charge_nano_usd) > 0n, 'the seconds it ran are charged');
+        assert.strictEqual(String(done.charged_nano), await rentCost(h, id));
+        assert.strictEqual(billing.held, 0n);
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a start cut off by a restart, then stopped before recovery: the rent is given back and its seconds settle', async () => {
+    const billing = await fakeBilling();
+    const { h, id, rent } = await cutAfterRent(billing);
+    try {
+        now += 60_000;
+        assert.strictEqual((await h.ownEndpoints.stop(PERSON, id)).status, 'stopping');
+        await h.ownEndpoints.tick();
+        assert.deepStrictEqual(await liveRents(h, id), [], 'no GPU runs for a stopped endpoint');
+        const done = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(done.status, 'stopped');
+        assert.strictEqual(done.instance_id, rent.id, 'the rent given back is on the row');
+        const settled = [...billing.settlements.values()];
+        assert.strictEqual(settled.length, 1, 'the hold was settled, not released');
+        assert.deepStrictEqual(billing.releases, []);
+        assert.ok(BigInt(settled[0].charge_nano_usd) > 0n, 'the seconds it ran are charged');
+        assert.strictEqual(billing.held, 0n);
+    } finally { await h.stop(); await billing.close(); }
+});
+
 async function teardown() {
     const errors = [];
     for (const get of [() => plainStop, () => billingStop]) {

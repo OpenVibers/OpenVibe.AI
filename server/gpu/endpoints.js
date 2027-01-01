@@ -624,19 +624,32 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         return n <= BIGINT_MAX ? n : null;
     }
 
-    /** The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. */
+    /**
+     * The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. A start cut off by a
+     * restart left its row claimed with no rent linked, and the provisioner may see that rent ready before
+     * recoverStart's wait is over: the rent is linked here, so the owner reaches it and its seconds settle. A row
+     * linked to another rent is not this rent's to turn on.
+     */
     async function ready(instanceRow, _endpoint) {
         if (!instanceRow || !instanceRow.own_endpoint_id) return;
         const url = publicBase() + '/' + instanceRow.own_endpoint_id + '/v1';
-        await db.prepare("UPDATE own_endpoints SET status = 'running', endpoint = ?, url = ?, ready_at = ?, error = NULL, updated_at = ? WHERE id = ? AND status IN ('starting','requested')")
-            .run(String(_endpoint || ''), url, at(now()), at(now()), instanceRow.own_endpoint_id);
+        const rent = String(instanceRow.id || '');
+        await db.prepare(`UPDATE own_endpoints SET status = 'running', instance_id = COALESCE(instance_id, ?), started_at = COALESCE(started_at, ?),
+                endpoint = ?, url = ?, ready_at = ?, error = NULL, updated_at = ? WHERE id = ? AND status IN ('starting','requested') AND (instance_id IS NULL OR instance_id = ?)`)
+            .run(rent, instanceRow.started_at || at(now()), String(_endpoint || ''), url, at(now()), at(now()), instanceRow.own_endpoint_id, rent);
     }
 
     /** The provisioner calls this when a private rent is given back (idle, stop, death, time). */
     async function afterDestroy(instanceRow, reason) {
         if (!instanceRow || !instanceRow.own_endpoint_id) return;
-        const row = await rowById(instanceRow.own_endpoint_id);
+        let row = await rowById(instanceRow.own_endpoint_id);
         if (!row) return;
+        if (!row.instance_id && instanceRow.id) {
+            // never linked (a start cut off by a restart, then stopped or dead): the seconds this rent ran are settled
+            await db.prepare('UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND instance_id IS NULL')
+                .run(String(instanceRow.id), instanceRow.started_at || at(now()), at(now()), row.id);
+            row = await rowById(row.id);
+        }
         const fresh = await db.prepare('SELECT * FROM gpu_instances WHERE id = ?').get(instanceRow.id);
         const failed = /answer|died|state|never|dead|error|refused/i.test(String(reason || ''));
         await db.prepare('UPDATE own_endpoints SET status = ?, stopped_at = ?, error = ?, updated_at = ? WHERE id = ?')
