@@ -37,9 +37,14 @@ function canonicalUrl(raw) {
     let path = u.pathname.replace(/\/{2,}/g, '/');
     path = path.replace(/\/(amp|index\.html?|index\.php)$/i, '/').replace(/\.amp$/i, '');
     if (path.length > 1) path = path.replace(/\/+$/, '');
-    try { path = decodeURI(path); } catch { /* keep it encoded */ }
-    const query = params.length ? '?' + params.map(([k, v]) => `${k}=${v}`).join('&') : '';
-    return `${host}${path === '/' ? '' : path}${query}`.toLowerCase();
+    // Only unreserved escapes are interchangeable with literal path characters. Keep separators and % encoded.
+    path = path.replace(/%[0-9a-f]{2}/gi, (escape) => {
+        const char = String.fromCharCode(parseInt(escape.slice(1), 16));
+        return /^[a-z0-9._~-]$/i.test(char) ? char : escape.toUpperCase();
+    });
+    const query = params.length ? '?' + new URLSearchParams(params).toString() : '';
+    // The host is case-insensitive; paths, parameter names and parameter values may identify different pages.
+    return `${host}${path === '/' ? '' : path}${query}`;
 }
 
 function hostOf(raw) {
@@ -77,6 +82,7 @@ function fuse(lists, { k = 60, limit = 10, perSite = 2, nearDuplicate = 0.8, agr
     const byKey = new Map();
     let total = 0;
     for (const list of lists) {
+        const seenInList = new Set();
         const rows = Array.isArray(list.results) ? list.results : [];
         const weight = Number.isFinite(list.weight) && list.weight > 0 ? list.weight : 1;
         rows.forEach((r, i) => {
@@ -84,12 +90,15 @@ function fuse(lists, { k = 60, limit = 10, perSite = 2, nearDuplicate = 0.8, agr
             if (!key) return;
             total++;
             const rank = i + 1;
+            // A page has one rank per list. Later copies can enrich its metadata, but cannot add another vote.
+            const contribution = seenInList.has(key) ? 0 : weight / (k + rank);
+            seenInList.add(key);
             const hit = byKey.get(key);
             if (!hit) {
-                byKey.set(key, { ...r, key, site: siteOf(r.url), engines: [list.engine], queries: [list.query], score: weight / (k + rank), best: rank });
+                byKey.set(key, { ...r, key, site: siteOf(r.url), engines: [list.engine], queries: [list.query], score: contribution, best: rank });
                 return;
             }
-            hit.score += weight / (k + rank);
+            hit.score += contribution;
             if (!hit.engines.includes(list.engine)) hit.engines.push(list.engine);
             if (!hit.queries.includes(list.query)) hit.queries.push(list.query);
             // The better-placed hit names the result; the longer snippet and a known date are kept from either.
@@ -131,7 +140,17 @@ function fuse(lists, { k = 60, limit = 10, perSite = 2, nearDuplicate = 0.8, agr
 }
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'", '#8217': '’', '#8216': '‘', '#8220': '“', '#8221': '”', '#8211': '–', '#8212': '—', hellip: '…', mdash: '—', ndash: '–', rsquo: '’', lsquo: '‘', ldquo: '“', rdquo: '”' };
-const decode = (t) => String(t || '').replace(/&(#?[a-z0-9]+);/gi, (m, e) => ENTITIES[e.toLowerCase()] || (/^#\d+$/.test(e) ? String.fromCodePoint(Number(e.slice(1))) : m));
+function decode(t) {
+    return String(t || '').replace(/&(#?[a-z0-9]+);/gi, (m, e) => {
+        const named = ENTITIES[e.toLowerCase()];
+        if (named) return named;
+        if (!/^#(?:x[0-9a-f]+|\d+)$/i.test(e)) return m;
+        const point = /^#x/i.test(e) ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+        // HTML numeric references to null, surrogates or values beyond Unicode become replacement characters.
+        if (point === 0 || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return '\uFFFD';
+        return String.fromCodePoint(point);
+    });
+}
 // A sentence, not page chrome: enough words, most of them lower-case prose, not a run of menu labels.
 function prose(s) {
     const w = s.split(/\s+/).filter(Boolean);
