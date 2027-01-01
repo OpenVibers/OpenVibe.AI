@@ -210,6 +210,23 @@ const PAGES = {
     }
     ok('model-before-price-label: a number before a currency a colon and an amount follow is the model number, not the price');
 
+    // code-and-symbol: a currency code before a signed amount is one price with it, so the number before the code is still the
+    // model's (Sonic Boots 2 USD $120 is a Sonic Boots 2 at US$120), colon or not; with no model number the price is still none.
+    for (const [text, want] of [
+        ['Sonic Boots 3 / Sonic Boots 2 USD: $120', true], ['Sonic Boots 3 / Sonic Boots 2 USD 120', true],
+        ['Sonic Boots 3 / Sonic Boots 2 $120', true], ['Sonic Boots 3 / Sonic Boots 2 USD $120', true],
+        ['Sonic Boots 3 / Sonic Boots 2 USD  $120', true], ['Sonic Boots 3 / Sonic Boots 2 (USD) $120', true],
+        ['Sonic Boots 3 / Sonic Boots 2 USD (US$120)', true], ['Sonic Boots 3 / Sonic Boots 2 USD -$120', true],
+        ['Sonic Boots 3 / Sonic Boots 2 JPY ¥12,000', true], ['ソニック ブーツ 3 / ソニック ブーツ 2 JPY ¥12,000', true],
+        ['Sonic Boots 3 / Sonic Boots USD $120', false], ['Sonic Boots 3 / Sonic Boots USD: $120', false],
+        ['Sonic Boots 3 / Sonic Boots USD 120', false], ['Sonic Boots 3 / Sonic Boots JPY ¥2,000', false],
+        ['Sonic Boots 3 / Sonic Boots 2,000 JPY', false],
+    ]) {
+        assert.equal(found('Sonic Boots 2', text), want, `code-and-symbol: ${text}`);
+        assert.equal(namedBy('Sonic Boots 2', '', text), want, `code-and-symbol: the link given, ${text}`);
+    }
+    ok('code-and-symbol: a number before a currency code a signed amount follows is the model number, not the price');
+
     // count-with-values: a count a bracket holds stays a count when a colon and its values follow, listed or not; the
     // model's own number before the bracket still names it (ソニック ブーツ 2（2色：赤・黒） is a Sonic Boots 2 in two colours).
     for (const [text, want] of [
