@@ -250,14 +250,25 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         // at no charge, as a cut-off (its usage row says so). Its answer was confirmed while the row was running, so it
         // came before that close: it is charged now on that usage row, by its id, once, and the closed run says what it
         // cost. An answer the tick's close came before, or one whose confirm failed, is a late answer: never charged.
-        const chargeCutOff = (still) => {
+        // The charge and the run's cost are written in the transaction that locked the row (the end, or ended()), and a
+        // failure of either is that transaction's: the database rolls both back together, so it is never swallowed here
+        // (a rolled-back charge with a committed end would leave the key charged nothing). A retryable one (40001/40P01)
+        // runs the whole end again; one that outlasts every attempt leaves the charge owed on the row (keepCutOff).
+        const chargeCutOff = async (still) => {
             if (!hold || !(cost > 0) || confirmed !== 'won' || !still || still.status === 'running') return null;
-            return db.tx(async () => {
-                const took = await keys.cutOffCharge(hold.ref, { cost_usd: cost });
-                if (took == null) return null;
-                await db.prepare('UPDATE search_monitor_runs SET cost_usd = ? WHERE id = ?').run(usd(took), runId);
-                return usd(took);
-            }).catch((e) => { log.warn(`[monitors] charge ${m.id} after its cut-off: ${e && e.message}`); return null; });
+            const took = await keys.cutOffCharge(hold.ref, { cost_usd: cost });
+            if (took == null) return null;
+            await db.prepare('UPDATE search_monitor_runs SET cost_usd = ?, hold = NULL WHERE id = ?').run(usd(took), runId);
+            return usd(took);
+        };
+        // The charge above could not be written on any attempt: the confirmed cost and the usage row's id stay on the
+        // closed run (cut_off_owed), in one statement that commits by itself, and the tick charges them there once
+        // (closeCutOff; a usage row charged already moves nothing). A run still running, or still holding, is left as is.
+        const keepCutOff = async () => {
+            if (!hold || !(cost > 0) || confirmed !== 'won') return;
+            await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status <> 'running' AND hold IS NULL")
+                .run(JSON.stringify({ ...refNow(), cost_usd: usd(cost), cut_off_owed: true }), runId)
+                .catch((e) => log.warn(`[monitors] charge ${m.id} after its cut-off, kept for the tick: ${e && e.message}`));
         };
         // What the answer cost is charged first, on its own: the original hold settles at that cost in one statement that
         // commits by itself, before any of the run's bookkeeping. That bookkeeping runs in transactions the database may
@@ -360,7 +371,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 .run(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, owed ? JSON.stringify(owed) : null, runId);
             await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), error, iso(now()), m.id);
             return { id: runId, status: error ? 'error' : 'ok', new_count: fresh.length, cost_usd: usd(cost), ...(error ? { error } : {}), ...(feed ? { feed } : {}), kept };
-        }).catch((e) => { told = []; return ended(m, runId, started, hold, cost, e, chargeCutOff, endPending); });
+        }).catch((e) => { told = []; return ended(m, runId, started, hold, cost, e, chargeCutOff, endPending, keepCutOff); });
         const { kept, ...result } = end;
         for (const x of told) await webhooks.findFeed(x).catch((e) => log.warn(`[find-feeds] ${m.id} ${x.event && x.event.type} ${x.event && x.event.id} webhook: ${e && e.message}`));
         if (kept && kept.length && !m.feed && webhooks && typeof webhooks.emit === 'function') {
@@ -378,7 +389,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
      *  for the tick. This failing too leaves the row running with its ref, and the hold is settled at that cost on its
      *  own (the cost written on the ref before the end may have failed as well), so the tick past the timeout closes the
      *  row at the charge it reads from the key's usage. It never throws. */
-    async function ended(m, runId, started, hold, cost, cause, chargeCutOff, endPending) {
+    async function ended(m, runId, started, hold, cost, cause, chargeCutOff, endPending, keepCutOff) {
         const why = `the run's end could not be written: ${String((cause && cause.message) || 'unknown').slice(0, 200)}`;
         log.warn(`[monitors] end ${m.id}: ${cause && cause.message}`);
         try {
@@ -411,6 +422,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 try { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); }
                 catch (e2) { log.warn(`[monitors] settle ${m.id} left for the tick: ${e2 && e2.message}`); }
             }
+            // A run the tick cut off after its answer was confirmed, whose charge on that cut-off failed on every attempt.
+            await keepCutOff();
             return { id: runId, status: 'error', new_count: 0, cost_usd: usd(cost), error: why };
         }
     }
@@ -461,6 +474,10 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 // confirm failed, or a confirmed one outlasted the timeout) is given back at no charge as a cut-off: its
                 // process, if it is alive with an answer confirmed before this close, charges that answer on it (runIt).
                 if (h && !waiting) await h.settle(!priced && (running || Number.isFinite(confirmedAt)) ? { cost_usd: 0, cutOff: true } : { cost_usd: owed });
+                // A closed run whose worker's answer was confirmed before this close cut it off, and whose charge on that
+                // cut-off its worker could not write (runIt's keepCutOff): the cost it left is charged here on the usage
+                // row, by its id, once (one charged already moves nothing), and the row then says what the key was charged.
+                if (!h && !running && ref.cut_off_owed === true && priced) await keys.cutOffCharge(ref, { cost_usd: owed });
                 if (!waiting) {
                     const u = await db.prepare("SELECT cost_usd FROM exchange_key_usage WHERE id = ? AND key_id = ? AND status <> 'reserved'").get(String(ref.id), String(ref.key_id));
                     charged = u ? usd(u.cost_usd) : null;

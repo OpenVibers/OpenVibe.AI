@@ -262,7 +262,7 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // no answer was confirmed on: that late answer charges nothing, whatever its writes did. Which came first is
         // settled on the run's row (the confirm takes only a running row), never by a clock, so a skewed clock changes nothing.
         const ownerR = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';   // an owner of its own, below its monitor limit
-        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failConfirm = false, afterCost = false, inLate = false, stall = false } = {}) => {
+        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failConfirm = false, afterCost = false, inLate = false, stall = false, failCharge = 0 } = {}) => {
             const keyR = await keyFor(ownerR);
             const tickProc = boot();
             let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false, costKnown = false, stalled = null;
@@ -270,6 +270,10 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             // behind it or ahead of it. What happened first is never read from a clock, so it charges the same either way.
             const tickThere = async () => { at += skew; try { await tickProc.tick(); } finally { at -= skew; } };
             const cost = /^UPDATE search_monitor_runs SET hold = \? WHERE id = \? AND \(status = 'running' OR hold->>'answered_at' IS NOT NULL\)$/;
+            // failCharge: the run's cost write after its charge on a cut-off fails that many times, as the database fails a
+            // statement it will run again (40001), after the charge itself went through in the same transaction.
+            const chargeWrite = /^UPDATE search_monitor_runs SET cost_usd = \?(, hold = NULL)? WHERE id = \?$/;
+            let chargeFails = failCharge;
             // The tick after the save comes in before the next transaction the run starts outside one (its end).
             const raceDb = { tx: async (fn, o) => {
                 if (closing && !db.inTransaction()) { const c = closing; closing = null; await c; }
@@ -284,6 +288,10 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                 const st = !afterCost ? raw : Object.fromEntries(['get', 'run', 'all'].map((m) => [m, async (...a) => { await priced(); return raw[m](...a); }]));
                 // failConfirm: the run's confirm of its answer on its row fails.
                 if (failConfirm && /^UPDATE search_monitor_runs SET hold = hold \|\| /.test(sql)) return { ...st, get: async () => { throw new Error('connection reset'); } };
+                if (chargeWrite.test(sql)) return { ...st, run: async (...a) => {
+                    if (chargeFails > 0) { chargeFails--; throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' }); }
+                    return st.run(...a);
+                } };
                 if (!cost.test(sql)) return st;
                 return { ...st, run: async (...a) => {
                     await priced();
@@ -357,6 +365,13 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             // A worker that takes longer than the timeout to price its answer is taken for gone: the tick gives the hold back
             // at no charge (the key holds nothing meanwhile), and the worker, alive after all, charges its $0.02 once.
             ['Stalled lanterns', { stall: true }, 0.02],
+            // stalled-charge-rollback (review of ac434aa5): the run's cost write after that charge fails once (40001), rolling
+            // the charge back with it: the whole end runs again and charges $0.02, once. Failing on every attempt, the
+            // confirmed cost and its usage id stay on the closed run, and the tick charges them: $0.02, once. A tick before
+            // the answer still charges nothing.
+            ['Stalled rolled-back-charge lanterns', { stall: true, failCharge: 1 }, 0.02],
+            ['Stalled charge-never-written lanterns', { stall: true, failCharge: Infinity }, 0.02],
+            ['Stalled pre-answer rolled-back-charge lanterns', { beforeAnswer: true, failCharge: Infinity }, 0],
         ]) {
             const r = await costRace(name, opts);
             if (opts.stall) assert.deepEqual(r.stalled, { spent: 0, reserved: 0 }, `${name}: a worker gone past the timeout holds nothing`);
