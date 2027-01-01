@@ -512,6 +512,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
     }
 
     // ── Costs (24 h / 7 d) and savings (7 d) ───────────────────
+    const blankProvider = (provider) => ({ provider, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0, failures: 0, failed: 0, stepped_in: 0, by_model: [] });
     async function costs(window = '7d') {
         const days = window === '24h' ? 1 : 7;
         const sinceDay = new Date(clock.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
@@ -520,21 +521,29 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
             FROM usage_daily WHERE day >= ? GROUP BY provider_key, model_key ORDER BY cost DESC LIMIT 200`).all(sinceDay);
         const byProvider = new Map();
         for (const r of daily) {
-            const p = byProvider.get(r.provider_key) || { provider: r.provider_key, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0, failures: 0, by_model: [] };
+            const p = byProvider.get(r.provider_key) || blankProvider(r.provider_key);
             p.calls += Number(r.calls); p.cost += Number(r.cost); p.tokens_in += Number(r.tokens_in); p.tokens_out += Number(r.tokens_out);
             p.by_model.push({ model: r.model_key, calls: Number(r.calls), cost: Number(r.cost), tokens_in: Number(r.tokens_in), tokens_out: Number(r.tokens_out) });
             byProvider.set(r.provider_key, p);
         }
         const since = new Date(clock.now() - days * 86400000).toISOString();
+        // An attempt that timed out or failed is `stepped_in` when a later attempt of the same run answered (another
+        // provider, or the same one again): the caller got an answer. It is `failed` when nothing after it in its run
+        // answered: the caller got an error. `failures` stays both together, as before. Old rows are read as they are.
         let failures = [];
         try {
-            failures = await db.prepare(`SELECT provider_key, model_key, COUNT(*)::bigint AS n FROM requests WHERE created_at >= ? AND status IN ('error', 'timeout') GROUP BY provider_key, model_key`).all(since);
+            failures = await db.prepare(`SELECT rq.provider_key, rq.model_key,
+                    COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM requests nx WHERE nx.run_id = rq.run_id AND nx.seq > rq.seq AND nx.status = 'ok'))::bigint AS stepped_in,
+                    COUNT(*)::bigint AS n
+                FROM requests rq WHERE rq.created_at >= ? AND rq.status IN ('error', 'timeout') GROUP BY rq.provider_key, rq.model_key`).all(since);
         } catch { failures = []; }
         for (const f of failures) {
-            const p = byProvider.get(f.provider_key) || { provider: f.provider_key, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0, failures: 0, by_model: [] };
-            p.failures += Number(f.n);
-            const m = p.by_model.find((x) => x.model === f.model_key);
-            if (m) m.failures = (m.failures || 0) + Number(f.n); else p.by_model.push({ model: f.model_key, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0, failures: Number(f.n) });
+            const p = byProvider.get(f.provider_key) || blankProvider(f.provider_key);
+            const n = Number(f.n), steppedIn = Number(f.stepped_in) || 0;
+            p.failures += n; p.stepped_in += steppedIn; p.failed += n - steppedIn;
+            let m = p.by_model.find((x) => x.model === f.model_key);
+            if (!m) { m = { model: f.model_key, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0 }; p.by_model.push(m); }
+            m.failures = (m.failures || 0) + n; m.stepped_in = (m.stepped_in || 0) + steppedIn; m.failed = (m.failed || 0) + n - steppedIn;
             byProvider.set(f.provider_key, p);
         }
         return { since: sinceDay, window: days === 1 ? '24h' : '7d', by_provider: [...byProvider.values()].map((p) => ({ ...p, by_model: p.by_model.sort((a, b) => b.cost - a.cost) })) };
