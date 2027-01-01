@@ -674,6 +674,17 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             notified_at = CASE WHEN excluded.notified_at IS NULL AND excluded.state = 'open' AND provider_circuits.state = 'open'
                 AND provider_circuits.failure_class = excluded.failure_class AND excluded.failure_class IN ('balance', 'auth') THEN provider_circuits.notified_at ELSE excluded.notified_at END
         WHERE NULLIF(provider_circuits.key_stamp, '') IS NOT DISTINCT FROM excluded.key_stamp`);
+    // A sibling's account pause closed by another model's answer, only while it is still the episode that call was sent
+    // to probe (episodeOf: opening, retry time, failure count, class) and still the current key's, in the same
+    // statement: a 402 that lands between the read and this write (while the audit waits) keeps its new pause.
+    const closeProbedCircuit = db.prepare(`UPDATE provider_circuits SET state = 'closed', failure_class = NULL, consecutive_failures = 0,
+            opened_at = NULL, retry_at = NULL, backoff_ms = 0, notified_at = NULL
+        WHERE provider_key = CAST(@provider_key AS text) AND model_key = CAST(@model_key AS text) AND state = 'open'
+            AND failure_class IS NOT DISTINCT FROM CAST(@failure_class AS text)
+            AND COALESCE(opened_at, 0) = CAST(@opened_at AS bigint) AND COALESCE(retry_at, 0) = CAST(@retry_at AS bigint)
+            AND COALESCE(consecutive_failures, 0) = CAST(@consecutive_failures AS bigint)
+            AND NULLIF(key_stamp, '') IS NOT DISTINCT FROM CAST(@key_stamp AS text)
+            AND EXISTS (SELECT 1 FROM provider_key_current cur WHERE cur.provider_key = CAST(@provider_key AS text) AND NULLIF(cur.key_stamp, '') IS NOT DISTINCT FROM CAST(@key_stamp AS text))`);
     const putFailureCount = db.prepare(`INSERT INTO provider_failure_counts (provider_key, failure_class, count, updated_at)
         VALUES (@provider_key, @failure_class, 1, @updated_at)
         ON CONFLICT(provider_key, failure_class) DO UPDATE SET count = provider_failure_counts.count + excluded.count, updated_at = excluded.updated_at`);
@@ -907,13 +918,14 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         for (const other of await listCircuits.all(key)) {
             if ((other.model_key || '') === modelKey || other.state !== 'open' || !accountLimit(other)) continue;
             if (!probed(other)) continue;
-            await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(other.consecutive_failures) || 0, model: other.model_key || '', by: modelKey } });
-            await putCircuit.run({
-                provider_key: key, model_key: other.model_key || '', state: 'closed', failure_class: null, consecutive_failures: 0,
-                opened_at: null, retry_at: null, backoff_ms: 0, key_stamp: other.key_stamp == null ? current : other.key_stamp,
-                last_error: other.last_error || null, last_success_at: other.last_success_at == null ? null : Number(other.last_success_at),
-                last_failure_at: other.last_failure_at == null ? null : Number(other.last_failure_at), notified_at: null,
+            // The close is conditional on that episode in the write itself, and only a close that landed is audited.
+            const closed = await closeProbedCircuit.run({
+                provider_key: key, model_key: other.model_key || '', failure_class: other.failure_class || null,
+                opened_at: Number(other.opened_at) || 0, retry_at: Number(other.retry_at) || 0,
+                consecutive_failures: Number(other.consecutive_failures) || 0, key_stamp: current || null,
             });
+            if (!closed || !closed.changes) continue;
+            await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(other.consecutive_failures) || 0, model: other.model_key || '', by: modelKey } });
         }
         await syncProviderHealth(key);
         countAnswer(key, modelKey, false);

@@ -246,6 +246,86 @@ t.test('older-success-same-ms: a call sent before the empty account was heard, i
     } finally { await h.stop(); await seam.close(); await other.close(); }
 });
 
+t.test('reopened-during-close: B closes A only while A is the pause B was sent to probe, in the write itself', async () => {
+    // B probes A's expired empty-account pause. Another 402 for A (count 2, a later retry) that commits after B's
+    // success read A and before it wrote (where the audit used to wait) keeps A open: the close is conditional on the
+    // episode B saw, in its own statement, and only a close that landed is audited (AI#1294 review).
+    let emptyA = true, holdB = false, releaseB = null;
+    const seam = await seamServer(async (body) => {
+        if (body.model === 'model-a' && emptyA) return { status: 402, body: fixtures.deepseek_balance.body };
+        if (holdB) { holdB = false; await new Promise((r) => { releaseB = r; }); }
+        return { text: `from ${body.model}`, model: body.model, usage: { input: 3, output: 2 } };
+    });
+    const other = await seamServer(() => ({ text: 'from other', model: 'model-c', usage: { input: 3, output: 2 } }));
+    let now = 1762400000000;
+    const h = await boot({ clock: { now: () => now }, ownerNotify: async () => true, env: {
+        AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '5', AI_BREAKER_EXHAUSTED_COOLDOWN_MS: '900000',
+    } });
+    await trimProviders(h, ['shared', 'local', 'stub']);
+    const query = h.db.query, audit = h.registry.audit;
+    const closedA = [];
+    h.registry.audit = async function (sub, action, type, id, opts, ...rest) {
+        const m = (opts && opts.metadata) || {};
+        if (action === 'provider.circuit_closed' && id === 'seam' && m.model === 'model-a') closedA.push(m);
+        return audit.call(this, sub, action, type, id, opts, ...rest);
+    };
+    // Another 402 for A, committed as recordFailure writes it: a new opening, a later retry, count 2 or more.
+    const reopenA = (count) => query.call(h.db, `UPDATE provider_circuits SET state = 'open', consecutive_failures = $1, opened_at = $2, retry_at = $3
+        WHERE provider_key = 'seam' AND model_key = 'model-a'`, [count, now, now + 900000]);
+    const rowA = () => h.db.prepare("SELECT state, consecutive_failures, retry_at FROM provider_circuits WHERE provider_key = 'seam' AND model_key = 'model-a'").get();
+    try {
+        await provider(h, { key: 'seam', base_url: seam.url });
+        await provider(h, { key: 'other', base_url: other.url });
+        await model(h, 'seam', 'model-a');
+        await model(h, 'seam', 'model-b');
+        await model(h, 'other', 'model-c');
+        const aFirst = await route(h, { provider: 'seam', model: 'model-a' }, [{ provider: 'other', model: 'model-c' }]);
+        const bFirst = await route(h, { provider: 'seam', model: 'model-b' }, [{ provider: 'other', model: 'model-c' }]);
+        assert.strictEqual((await ask(h, aFirst)).provider, 'other');
+        assert.strictEqual((await h.pool.health('seam', 'model-a')).state, 'open');
+
+        // Changed during the close: B's own row landed, B's success has read A's rows, and the 402 commits next.
+        now += 900001;
+        let bClosed = false, injected = 0;
+        h.db.query = async function (text, values) {
+            const out = await query.call(this, text, values);
+            const sql = String(text);
+            if (/^\s*INSERT INTO provider_circuits\b/.test(sql) && Array.isArray(values) && values.includes('model-b') && values.includes('closed')) bClosed = true;
+            else if (bClosed && !injected && /^SELECT \* FROM provider_circuits WHERE provider_key = .* ORDER BY model_key/.test(sql)) { injected++; await reopenA(2); }
+            return out;
+        };
+        let during;
+        try { during = await ask(h, bFirst); } finally { h.db.query = query; }
+        assert.deepStrictEqual([during.provider, during.model], ['seam', 'model-b'], 'B probes the key and answers');
+        assert.strictEqual(injected, 1, 'the 402 committed between the read and the write');
+        let a = await rowA();
+        assert.deepStrictEqual([a.state, Number(a.consecutive_failures), Number(a.retry_at)], ['open', 2, now + 900000], 'the new pause stays, count and later retry intact');
+        assert.strictEqual(closedA.length, 0, 'a close that did not land is not audited');
+
+        // Changed before the close: A reopens while B is on its way.
+        now += 900001;
+        holdB = true;
+        const pending = ask(h, bFirst);
+        while (!releaseB) await new Promise((res) => setImmediate(res));
+        await reopenA(3);
+        releaseB();
+        releaseB = null;
+        assert.strictEqual((await pending).provider, 'seam');
+        a = await rowA();
+        assert.deepStrictEqual([a.state, Number(a.consecutive_failures), Number(a.retry_at)], ['open', 3, now + 900000], 'a pause B did not see stays');
+        assert.strictEqual(closedA.length, 0);
+
+        // Unchanged: B's probe of A's pause closes it, and that close is audited once.
+        now += 900001;
+        emptyA = false;
+        assert.strictEqual((await ask(h, bFirst)).provider, 'seam');
+        a = await rowA();
+        assert.deepStrictEqual([a.state, Number(a.consecutive_failures), a.retry_at], ['closed', 0, null], 'the probed pause closes');
+        assert.strictEqual(closedA.length, 1, 'one audit for the close that landed');
+        assert.deepStrictEqual([closedA[0].by, closedA[0].after_failures], ['model-b', 3]);
+    } finally { h.db.query = query; h.registry.audit = audit; await h.stop(); await seam.close(); await other.close(); }
+});
+
 t.test('a run of transient failures opens for 30 s, doubles on a failed probe, and closes on success', async () => {
     let failing = true;
     const seam = await seamServer(() => failing ? { status: 503, body: { error: { message: 'overloaded' } } } : { text: 'back', model: 'm', usage: { input: 2, output: 1 } });
