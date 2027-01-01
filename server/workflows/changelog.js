@@ -6,6 +6,11 @@
  * through the AI task `blog.changelog.tag`, so the owner's choice for that task decides the model
  * (the cheapest good one by default) and the person can change it on Exchange.
  *
+ * Background work (2027-01-01): Blog's tagger runs on a timer and no person waits for it. On the interactive
+ * default.json route the provider's own 30 s chat timeout cut the free gemma-4-26b off while it needed about 22 s in
+ * the middle and longer at the tail: 141 of Google AI Studio's 142 failed tries in a day were this job. The
+ * background route gives it the background latency class, and its step asks for 120 s.
+ *
  * Housekeeping never reaches this workflow: Blog classifies library pins, merges and test-only,
  * docs-only or CI-only commits as internal itself (server/changelog/tags.js).
  */
@@ -17,6 +22,8 @@ const AREAS = [
     'notifications', 'feed', 'wiki', 'blog', 'community', 'meme', 'shop', 'tools', 'exchange', 'git',
 ];
 const KINDS = ['new', 'better', 'fixed', 'internal'];
+/** How long one tagging call may take: nobody waits, so a slow free model may finish. */
+const TIMEOUT_MS = 120000;
 
 const ENTRY = OBJ({
     id: STR(80),
@@ -45,7 +52,7 @@ const template = {
 - plain: the subject in plain words a member would understand, without the pull request number ("(#714)"), without a stage tag ("[A6]", "[C2]"), without a version prefix and without hype. Keep the names, numbers and facts the subject states; add none. At most 240 characters, one line.
 Answer with JSON only: {"tags":[{"id":"<the entry's id>","kind":"...","areas":["..."],"plain":"..."}]}, one object per entry, in the same order. Never drop or add an entry.`,
     user_prompt: 'Entries to tag:\n{{json entries}}\n\nAnswer with the JSON object only.',
-    default_route: 'default.json',
+    default_route: 'background.json',
     metadata: { json_name: 'tags' },
 };
 
@@ -57,9 +64,9 @@ const workflow = {
     description: 'Tag up to 25 shipped commit subjects with a kind, one to three areas and plain words.',
     input_schema: template.input_schema,
     output_schema: template.output_schema,
-    default_route: 'default.json',
-    steps: [{ kind: 'llm', template: 'blog.changelog.tag', operation: 'generate', output: 'json', params: { max_tokens: 2200, temperature: 0 } }],
+    default_route: 'background.json',
+    steps: [{ kind: 'llm', template: 'blog.changelog.tag', operation: 'generate', output: 'json', params: { max_tokens: 2200, temperature: 0, timeout_ms: TIMEOUT_MS } }],
     metadata: { internal: true },
 };
 
-module.exports = { templates: [template], workflows: [workflow], KINDS, AREAS };
+module.exports = { templates: [template], workflows: [workflow], KINDS, AREAS, TIMEOUT_MS };
