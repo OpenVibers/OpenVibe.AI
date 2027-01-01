@@ -526,8 +526,9 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         };
         // The rent keeps the charge Billing answers (billing.credit-hold-settle-result@1 charge_nano_usd): Billing may
         // charge less than AI asked (a lower price-book margin, a capped hold), and the rent must show what was paid.
-        // A settle queued for a retry has no answer yet, so it keeps AI's own figure until the queue delivers it
-        // (settledLater below).
+        // A settle queued for a retry has no answer yet, so the rent records no charge until the queue delivers it
+        // (settledLater below): the retry may be refused (409/422, a row kept for review), and then Billing charged
+        // nothing.
         let paid = charged;
         let queued = false;
         try {
@@ -547,8 +548,13 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
                 throw err;
             }
         }
-        // A queued settle the queue already delivered (settledLater) keeps the charge Billing answered there.
-        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?' + (queued ? ' AND billing_settled_at IS NULL' : ''))
+        if (queued) {
+            // Settled as far as this rent goes (the queue owns the retry); a delivery that already landed keeps its charge.
+            await db.prepare('UPDATE own_endpoints SET billing_settled_at = COALESCE(billing_settled_at, ?), updated_at = ? WHERE id = ?')
+                .run(at(now()), at(now()), row.id);
+            return null;
+        }
+        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?')
             .run(at(now()), paid.toString(), at(now()), row.id);
         return paid.toString();
     }
