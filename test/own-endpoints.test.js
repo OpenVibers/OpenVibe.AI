@@ -1445,6 +1445,36 @@ t.test('a start cut off by a restart, then stopped before recovery: the rent is 
     } finally { await h.stop(); await billing.close(); }
 });
 
+t.test('a row the release before turned on without its rent: the next pass links it, the owner reaches it, and its seconds settle', async () => {
+    const billing = await fakeBilling();
+    const { h, m, id, rent } = await cutAfterRent(billing);
+    try {
+        now += 60_000;
+        await h.gpus.tick();
+        // what the previous release's ready() left: running, with no rent linked
+        await h.db.prepare('UPDATE own_endpoints SET instance_id = NULL WHERE id = ?').run(id);
+        const chat = () => request(h.base, 'POST', `/api/v1/own-endpoints/${id}/v1/chat/completions`, { tok: userToken(), body: { model: id, messages: [{ role: 'user', content: 'hello' }] } });
+        assert.strictEqual((await chat()).status, 409, 'unlinked, the owner cannot reach it');
+        await h.ownEndpoints.tick();
+        const row = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(row.status, 'running');
+        assert.strictEqual(row.instance_id, rent.id, 'the pass links the rent');
+        const proxied = await chat();
+        assert.strictEqual(proxied.status, 200, proxied.text);
+        assert.strictEqual(m.chat.length, 1, 'the owner reaches their GPU');
+        // a row of another endpoint is never given this rent
+        assert.strictEqual((await h.db.prepare('SELECT COUNT(*) AS n FROM own_endpoints WHERE instance_id = ?').get(rent.id)).n, 1);
+        now += 61_000;
+        await h.gpus.tick();
+        const done = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(done.status, 'stopped');
+        const settled = [...billing.settlements.values()];
+        assert.strictEqual(settled.length, 1, 'the hold was settled, not released');
+        assert.strictEqual(String(done.charged_nano), await rentCost(h, id));
+        assert.strictEqual(billing.held, 0n);
+    } finally { await h.stop(); await billing.close(); }
+});
+
 async function teardown() {
     const errors = [];
     for (const get of [() => plainStop, () => billingStop]) {

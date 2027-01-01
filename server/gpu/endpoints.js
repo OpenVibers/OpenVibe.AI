@@ -684,14 +684,18 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
     async function recoverStart(row) {
         const since = new Date(row.updated_at).getTime();
         if (Number.isFinite(since) && now() - since < STALE_START_MS) return;
-        const inst = await db.prepare('SELECT id FROM gpu_instances WHERE own_endpoint_id = ? ORDER BY created_at DESC LIMIT 1').get(row.id);
-        if (inst) {
-            await db.prepare("UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = 'starting' AND instance_id IS NULL")
-                .run(String(inst.id), at(now()), at(now()), row.id);
-            return;
-        }
+        if (await linkLatestRent(row.id, 'starting')) return;
         await refuse(row.id, 'It did not start; nothing was rented.');
         await releaseHold(await rowById(row.id), 'it never started');
+    }
+
+    /** Link the endpoint's latest rent to a row in `status` that has none. False when it has no rent at all. */
+    async function linkLatestRent(id, status) {
+        const inst = await db.prepare('SELECT id, started_at FROM gpu_instances WHERE own_endpoint_id = ? ORDER BY created_at DESC LIMIT 1').get(id);
+        if (!inst) return false;
+        await db.prepare('UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = ? AND instance_id IS NULL')
+            .run(String(inst.id), status === 'starting' ? at(now()) : (inst.started_at || at(now())), at(now()), id, status);
+        return true;
     }
 
     /** One pass: start the requested, stop the stopping, and settle a rent whose death the provisioner saw. */
@@ -717,6 +721,12 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
             }
             if (row.status === 'starting' && !row.instance_id) {
                 await recoverStart(row);
+                continue;
+            }
+            if (row.status === 'running' && !row.instance_id) {
+                // turned on without its rent by the release before this one (a start cut off by a restart whose rent
+                // turned ready first): every request 409'd until the idle stop. Its rent is linked, so the owner reaches it.
+                await linkLatestRent(row.id, 'running');
                 continue;
             }
             if (row.instance_id && !row.billing_settled_at) {
