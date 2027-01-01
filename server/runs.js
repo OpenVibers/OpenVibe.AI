@@ -1759,6 +1759,13 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // the success path counts it, and a step that throws after that must not count it again.
         let taskSpendCounted = false;
         try {
+            // A run their yes pays waited in the queue after it was admitted: a yes taken back meanwhile stops it here,
+            // before any Balance hold or provider call, and its hold goes back (the failure below settles it at nothing).
+            // A provider's batch answer is not asked again: that work was already sent and done.
+            if (spendConsents && ctx.paidBy === 'consent' && !settleCancelled && !takeover && !ctx.batchAnswer
+                && !await spendConsents.allows(ctx.personSubject, ctx.spendService)) {
+                throw new AiError(402, 'ai.spend_not_allowed', 'They no longer let this service spend their Vibes. They can say yes again at openvibe.exchange/privacy/spending.');
+            }
             // AI Exchange F: hold prepaid Balance before the first managed provider call (AI_CREDITS, off by
             // default). A run with no project to bill (a first-party service, a cache hit, BYOK) begins no session
             // and never touches Billing.
