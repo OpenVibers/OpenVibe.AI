@@ -113,6 +113,26 @@ const PAGES = {
     assert.equal(found('Sonic Boots 2', '新作 ¥12,100(税込)', price), true);
     ok('a found page that writes another number where the name has one names none of it, in katakana as in Latin letters');
 
+    // price-not-model: a price after the model word is no model number, in either script. ソニック ブーツ ¥2,000 writes no
+    // Sonic Boots 2, so it cancels no 3 (the 2 of ¥2,000 once did); a real 2 before the price still names it.
+    for (const [name, text, want] of [
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ¥1,000', false], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ¥2,000', false],
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ¥3,000', false], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ 2 ¥2,000', true],
+        ['Sonic Boots 2', 'ソニック ブーツ 2 ¥2,000', true], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ￥２，０００', false],
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック Boots ¥2,000', false], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ 2,000円', false],
+        ['Sonic Boots 2', 'Sonic Boots 3 / Sonic Boots $2,000', false], ['Sonic Boots 2', 'Sonic Boots 3 / Sonic Boots 2,000 JPY', false],
+        ['Sonic Boots 2', 'Sonic Boots 3 / Sonic Boots 2 $2,000', true], ['Air Max 90', 'Air Max 1 / Air Max €90', false],
+        ['Air Max 90', 'Air Max 1 / Air Max 90 €90', true],
+    ]) {
+        assert.equal(found(name, text), want, `price-not-model: ${name} in ${text}`);
+        assert.equal(namedBy(name, '', text), want, `price-not-model: the link given, ${name} in ${text}`);
+    }
+    // Nor does a price count as the name's number where nothing clashes: ¥2,000 and ¥90 write no 2 or 90 of the name.
+    assert.equal(namedBy('Sonic Boots 2', '', 'ソニック ¥2,000'), false, 'sonic alone is one of three');
+    assert.equal(found('Air Max 90', 'Air ¥90'), false, 'air alone is one of three');
+    assert.equal(found('Air Max 90', 'Air 90'), true, 'a bare 90 still is the name\'s');
+    ok('price-not-model: a price after the model word is no model number, so it cancels no clash and names nothing');
+
     // ── A whole find over recorded pages and a recorded model ──
     let answer = null;
     const fetchImpl = async (url) => {

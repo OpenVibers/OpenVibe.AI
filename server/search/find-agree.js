@@ -19,7 +19,7 @@
  */
 const { siteOf, words } = require('./fusion');
 
-const { numberOf, moneyOf, unitOf, supportAmount, tidy } = require('./find-amounts');
+const { numberOf, moneyOf, unitOf, supportAmount, tidy, withoutPrices } = require('./find-amounts');
 const { dateOf, supportDate } = require('./find-dates');
 const { kanaOf, inKana, startBefore } = require('./find-kana');
 
@@ -147,10 +147,11 @@ function namePieces(text) {
  * name (not its maker's) is there, and none of its numbers meets another one in the same place ("Air Max 90" is not named
  * by "Air Max 1"; "Moc Toe Mid" is not by a post that only says "timberland"; "6-inch Premium Waterproof Boots" is not by
  * one about the Sonic × Timberland 6-inch boot). A word of the name written in katakana is there as well (find-kana.js):
- * a Japanese post that writes "ウォータープルーフブーツ" says "Waterproof Boots".
+ * a Japanese post that writes "ウォータープルーフブーツ" says "Waterproof Boots". A price is none of its numbers: the 2 of
+ * "¥2,000" is no Sonic Boots 2.
  */
 function namedBy(name, maker, given) {
-    const theirs = new Set(namePieces(maker)), all = namePieces(name), has = new Set(namePieces(given)), kana = kanaOf(given);
+    const theirs = new Set(namePieces(maker)), all = namePieces(name), has = new Set(namePieces(withoutPrices(given))), kana = kanaOf(given);
     const own = [...new Set(all)].filter((w) => !theirs.has(w));
     if (!own.length) return false;
     return !clashes(name, given) && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
@@ -198,10 +199,11 @@ function phraseBack(all, i, els, j, cut) {
  * Only the places that write the most of the name's words before that number in a row decide, so a number is the same
  * model's: "ソニック ブーツ 3 / マリオ ブーツ 2" is a Sonic Boots 3 and a Mario Boots 2, no Sonic Boots 2, while a text that
  * writes the name's own number after the same words as well is no clash ("Air Max 1 and Air Max 90"). The same number
- * elsewhere on the page is none either (the 2 of "ソニック ブーツ 3（全2色）", two colours, is no Sonic Boots 2).
+ * elsewhere on the page is none either (the 2 of "ソニック ブーツ 3（全2色）", two colours, is no Sonic Boots 2), nor a price
+ * after the same words, in either script: "ソニック ブーツ ¥2,000" and "Sonic Boots $2,000" write no 2 after Boots.
  */
 function clashes(name, given) {
-    const all = namePieces(name), there = namePieces(given), els = kanaWritten(given);
+    const text = withoutPrices(given), all = namePieces(name), there = namePieces(text), els = kanaWritten(text);
     return all.some((w, i) => {
         if (!/^\d+$/.test(w) || i === 0) return false;
         const seen = [];   // [how many of the name's words before w are written in a row there, the number written next]
@@ -341,7 +343,7 @@ function aboutIt(name, rows, { fields, sources, cited = [] }) {
     const other = new Set([...new Set([...cited, ...(Array.isArray(rows) ? rows : []).flatMap((r) => (r && Array.isArray(r.cited) ? r.cited : []))])].filter((n) => clashes(name, textOf(n))));
     const named = want.length && [...new Set(cited)].some((n) => {
         if (other.has(n)) return false;
-        const page = textOf(n), have = piecesOf(page), kana = kanaOf(page.slice(0, 4000));
+        const page = textOf(n), have = piecesOf(withoutPrices(page)), kana = kanaOf(page.slice(0, 4000));
         return want.filter((w) => have.has(w) || inKana(w, kana)).length * 2 >= want.length;
     });
     if (named) return true;

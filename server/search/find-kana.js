@@ -46,7 +46,10 @@ function joined(sounds) {
     return { key, cuts, vowels };
 }
 
-/** The katakana words of a text, each as its outline, and the number written next after it: [{ key, cuts, next }]. */
+/**
+ * The katakana words of a text, each as its outline: [{ key, cuts, vowels }]. The number after one is clashes' to read
+ * (find-agree.js), with the prices taken out first.
+ */
 function kanaOf(text) {
     const out = [], t = String(text || '').normalize('NFKC').slice(0, 8000);
     for (const hit of t.matchAll(RUN)) {
@@ -55,8 +58,8 @@ function kanaOf(text) {
             const v = SMALL.test(chars[i + 1] || '') ? VOWEL.get(chars[i + 1]) : VOWEL.get(ch) || '';
             return [...c].map((x, j) => [x, j === c.length - 1 ? v : '']);
         });
-        const word = joined(sounds), next = /^[^\p{L}\p{N}]*(\p{N}+)/u.exec(t.slice(hit.index + hit[0].length));
-        if (word.key) out.push({ ...word, next: next ? next[1] : null });
+        const word = joined(sounds);
+        if (word.key) out.push(word);
     }
     return out;
 }

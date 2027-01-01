@@ -19,6 +19,7 @@
  *                                  url: the page's own address, whose country can narrow "$" or "¥"
  *   localCurrency(url)             the currency of the country a page's address names (timberland.co.jp, …/en-us/…)
  *   plainNumber(v)                 a value a model gave for a number field: the number, or null when it says none
+ *   withoutPrices(text)            the text with every amount a currency is written beside taken out (a model's number is none)
  */
 const DOLLARS = ['USD', 'CAD', 'AUD', 'NZD', 'HKD', 'SGD', 'TWD', 'MXN'], KRONER = ['SEK', 'NOK', 'DKK'];
 /** What a currency is written as, and which ones it can mean. */
@@ -186,6 +187,19 @@ function amountsIn(raw, { loose = false } = {}) {
     return out;
 }
 
+// An amount with a currency written beside it: "¥2,000", "US$ 1,299.50", "3万9600円", "2,000 JPY"; the mark before it, or after
+// it when no other number follows (the ¥ of "Boots 2 ¥2,000" is the price's, not the 2's).
+const MONEY_AMOUNT = "\\d+(?:[.,'\u2019]\\d+)*(?:[万千億]\\d+(?:[.,'\u2019]\\d+)*)*[万千億]?";
+const PRICED = re(`(${MARK})\\)?:?\\s{0,2}\\(?[-\u2212+]?${MONEY_AMOUNT}|${MONEY_AMOUNT}\\s{0,2}\\(?(${MARK})\\)?(?!\\s*\\d)`, 'giu');
+/**
+ * A text with every price taken out, for the numbers of a thing's name (find-agree.js): "ソニック ブーツ ¥2,000" writes no 2
+ * after ブーツ. A lower-case currency code or a word that is something else as well ("try it", "won") is no mark, as for amountsIn.
+ */
+const withoutPrices = (raw) => tidy(raw).replace(PRICED, (hit, before, after) => {
+    const mark = before || after;
+    return (CODE.test(mark) && mark !== mark.toUpperCase()) || SOFT.test(mark) ? hit : ' ';
+});
+
 const only = (raw) => { const all = amountsIn(raw, { loose: true }); return all.length === 1 ? all[0] : null; };
 /** One amount out of a value: "150 pairs" → 150, "1.5k" → 1500. Null when it holds none, or more than one. */
 const numberOf = (raw) => { const x = only(raw); return x ? x.readings[0] : null; };
@@ -271,4 +285,4 @@ function plainNumber(v) {
     return Number.isFinite(n) ? n : null;
 }
 
-module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, localCurrency, tidy, plainNumber, DOTTED };
+module.exports = { amountsIn, numberOf, moneyOf, unitOf, supportAmount, localCurrency, tidy, plainNumber, withoutPrices, DOTTED };
