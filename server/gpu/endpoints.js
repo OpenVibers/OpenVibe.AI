@@ -461,6 +461,9 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         // A rent whose owner deleted their account has no subject any more (server/account-data.js): AI stops it.
         if (inst) await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: row.subject ? 'user:' + row.subject : 'service:ai' }).catch(() => null);
         if (await liveFor(row.id)) return Boolean(inst);
+        // A rent given back with no rent on the row (a start cut off by a restart, then a restart between the
+        // provisioner's destroy and its afterDestroy): it is linked first, so its seconds settle instead of a release.
+        if (!row.instance_id) await linkLatestRent(row.id, 'stopping');
         await markStopped(row.id);
         await settle(await rowById(row.id)).catch(() => null);
         return Boolean(inst);
@@ -624,19 +627,32 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         return n <= BIGINT_MAX ? n : null;
     }
 
-    /** The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. */
+    /**
+     * The provisioner calls this when a rent becomes ready: the public URL is the AI proxy. A start cut off by a
+     * restart left its row claimed with no rent linked, and the provisioner may see that rent ready before
+     * recoverStart's wait is over: the rent is linked here, so the owner reaches it and its seconds settle. A row
+     * linked to another rent is not this rent's to turn on.
+     */
     async function ready(instanceRow, _endpoint) {
         if (!instanceRow || !instanceRow.own_endpoint_id) return;
         const url = publicBase() + '/' + instanceRow.own_endpoint_id + '/v1';
-        await db.prepare("UPDATE own_endpoints SET status = 'running', endpoint = ?, url = ?, ready_at = ?, error = NULL, updated_at = ? WHERE id = ? AND status IN ('starting','requested')")
-            .run(String(_endpoint || ''), url, at(now()), at(now()), instanceRow.own_endpoint_id);
+        const rent = String(instanceRow.id || '');
+        await db.prepare(`UPDATE own_endpoints SET status = 'running', instance_id = COALESCE(instance_id, ?), started_at = COALESCE(started_at, ?),
+                endpoint = ?, url = ?, ready_at = ?, error = NULL, updated_at = ? WHERE id = ? AND status IN ('starting','requested') AND (instance_id IS NULL OR instance_id = ?)`)
+            .run(rent, instanceRow.started_at || at(now()), String(_endpoint || ''), url, at(now()), at(now()), instanceRow.own_endpoint_id, rent);
     }
 
     /** The provisioner calls this when a private rent is given back (idle, stop, death, time). */
     async function afterDestroy(instanceRow, reason) {
         if (!instanceRow || !instanceRow.own_endpoint_id) return;
-        const row = await rowById(instanceRow.own_endpoint_id);
+        let row = await rowById(instanceRow.own_endpoint_id);
         if (!row) return;
+        if (!row.instance_id && instanceRow.id) {
+            // never linked (a start cut off by a restart, then stopped or dead): the seconds this rent ran are settled
+            await db.prepare('UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND instance_id IS NULL')
+                .run(String(instanceRow.id), instanceRow.started_at || at(now()), at(now()), row.id);
+            row = await rowById(row.id);
+        }
         const fresh = await db.prepare('SELECT * FROM gpu_instances WHERE id = ?').get(instanceRow.id);
         const failed = /answer|died|state|never|dead|error|refused/i.test(String(reason || ''));
         await db.prepare('UPDATE own_endpoints SET status = ?, stopped_at = ?, error = ?, updated_at = ? WHERE id = ?')
@@ -671,14 +687,18 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
     async function recoverStart(row) {
         const since = new Date(row.updated_at).getTime();
         if (Number.isFinite(since) && now() - since < STALE_START_MS) return;
-        const inst = await db.prepare('SELECT id FROM gpu_instances WHERE own_endpoint_id = ? ORDER BY created_at DESC LIMIT 1').get(row.id);
-        if (inst) {
-            await db.prepare("UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = 'starting' AND instance_id IS NULL")
-                .run(String(inst.id), at(now()), at(now()), row.id);
-            return;
-        }
+        if (await linkLatestRent(row.id, 'starting')) return;
         await refuse(row.id, 'It did not start; nothing was rented.');
         await releaseHold(await rowById(row.id), 'it never started');
+    }
+
+    /** Link the endpoint's latest rent to a row in `status` that has none. False when it has no rent at all. */
+    async function linkLatestRent(id, status) {
+        const inst = await db.prepare('SELECT id, started_at FROM gpu_instances WHERE own_endpoint_id = ? ORDER BY created_at DESC LIMIT 1').get(id);
+        if (!inst) return false;
+        await db.prepare('UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND status = ? AND instance_id IS NULL')
+            .run(String(inst.id), status === 'starting' ? at(now()) : (inst.started_at || at(now())), at(now()), id, status);
+        return true;
     }
 
     /** One pass: start the requested, stop the stopping, and settle a rent whose death the provisioner saw. */
@@ -704,6 +724,12 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
             }
             if (row.status === 'starting' && !row.instance_id) {
                 await recoverStart(row);
+                continue;
+            }
+            if (row.status === 'running' && !row.instance_id) {
+                // turned on without its rent by the release before this one (a start cut off by a restart whose rent
+                // turned ready first): every request 409'd until the idle stop. Its rent is linked, so the owner reaches it.
+                await linkLatestRent(row.id, 'running');
                 continue;
             }
             if (row.instance_id && !row.billing_settled_at) {
