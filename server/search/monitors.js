@@ -32,6 +32,7 @@ const KEEP_NEW = 50;          // new results kept on a run, and sent
 const SEND_NEW = 25;          // new results in a webhook event
 const TICK_MS = 60_000;
 const DUE_PER_TICK = 5;
+const MARK_RETRIES = 5;     // attempts past the first at writing a cut-off's owed charge on its run (40001/40P01)
 const PAGE = 200;           // runs read at a time when closing cut-off runs
 // A run another process started and never finished (it restarted mid-run) is closed after this long: longer than any
 // one search runs. Runs going in this process are never closed this way, however long they take.
@@ -262,13 +263,19 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             return usd(took);
         };
         // The charge above could not be written on any attempt: the confirmed cost and the usage row's id stay on the
-        // closed run (cut_off_owed), in one statement that commits by itself, and the tick charges them there once
-        // (closeCutOff; a usage row charged already moves nothing). A run still running, or still holding, is left as is.
+        // closed run (cut_off_owed), and the tick charges them there once (closeCutOff; a usage row charged already moves
+        // nothing). A run still running, or still holding, is left as is. The marker is the only record left of what the
+        // key owes, so its write is a transaction of its own that the database runs again on 40001/40P01 (MARK_RETRIES);
+        // one that never commits is reported as an error (that charge is then lost, and the log says which) and gives false.
         const keepCutOff = async () => {
-            if (!hold || !(cost > 0) || confirmed !== 'won') return;
-            await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status <> 'running' AND hold IS NULL")
-                .run(JSON.stringify({ ...refNow(), cost_usd: usd(cost), cut_off_owed: true }), runId)
-                .catch((e) => log.warn(`[monitors] charge ${m.id} after its cut-off, kept for the tick: ${e && e.message}`));
+            if (!hold || !(cost > 0) || confirmed !== 'won') return true;
+            const marker = JSON.stringify({ ...refNow(), cost_usd: usd(cost), cut_off_owed: true });
+            return db.tx(() => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status <> 'running' AND hold IS NULL").run(marker, runId), { retries: MARK_RETRIES })
+                .then(() => true, (e) => {
+                    const said = `[monitors] charge ${m.id} run ${runId} after its cut-off could not be kept for the tick: $${usd(cost)} on usage ${hold.ref.id} is not charged: ${e && e.message}`;
+                    if (typeof log.error === 'function') log.error(said); else log.warn(said);
+                    return false;
+                });
         };
         // What the answer cost is charged first, on its own: the original hold settles at that cost in one statement that
         // commits by itself, before any of the run's bookkeeping. That bookkeeping runs in transactions the database may
@@ -423,8 +430,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 catch (e2) { log.warn(`[monitors] settle ${m.id} left for the tick: ${e2 && e2.message}`); }
             }
             // A run the tick cut off after its answer was confirmed, whose charge on that cut-off failed on every attempt.
-            await keepCutOff();
-            return { id: runId, status: 'error', new_count: 0, cost_usd: usd(cost), error: why };
+            const marked = await keepCutOff();
+            return { id: runId, status: 'error', new_count: 0, cost_usd: usd(cost), error: marked ? why : `${why}; the charge its answer owes could not be kept either` };
         }
     }
 

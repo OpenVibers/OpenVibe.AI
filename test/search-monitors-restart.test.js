@@ -262,7 +262,7 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // no answer was confirmed on: that late answer charges nothing, whatever its writes did. Which came first is
         // settled on the run's row (the confirm takes only a running row), never by a clock, so a skewed clock changes nothing.
         const ownerR = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';   // an owner of its own, below its monitor limit
-        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failConfirm = false, afterCost = false, inLate = false, stall = false, failCharge = 0 } = {}) => {
+        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failConfirm = false, afterCost = false, inLate = false, stall = false, failCharge = 0, failMarker = 0 } = {}) => {
             const keyR = await keyFor(ownerR);
             const tickProc = boot();
             let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false, costKnown = false, stalled = null;
@@ -274,6 +274,11 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             // statement it will run again (40001), after the charge itself went through in the same transaction.
             const chargeWrite = /^UPDATE search_monitor_runs SET cost_usd = \?(, hold = NULL)? WHERE id = \?$/;
             let chargeFails = failCharge;
+            // failMarker: the write that keeps that charge owed on the closed run (cut_off_owed) fails that many times, as
+            // the database fails a statement it will run again (40001). reported: what the run logged as an error.
+            const markerWrite = /^UPDATE search_monitor_runs SET hold = \? WHERE id = \? AND status <> 'running' AND hold IS NULL$/;
+            let markerFails = failMarker, markerTries = 0;
+            const reported = [];
             // The tick after the save comes in before the next transaction the run starts outside one (its end).
             const raceDb = { tx: async (fn, o) => {
                 if (closing && !db.inTransaction()) { const c = closing; closing = null; await c; }
@@ -288,6 +293,11 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                 const st = !afterCost ? raw : Object.fromEntries(['get', 'run', 'all'].map((m) => [m, async (...a) => { await priced(); return raw[m](...a); }]));
                 // failConfirm: the run's confirm of its answer on its row fails.
                 if (failConfirm && /^UPDATE search_monitor_runs SET hold = hold \|\| /.test(sql)) return { ...st, get: async () => { throw new Error('connection reset'); } };
+                if (markerWrite.test(sql)) return { ...st, run: async (...a) => {
+                    markerTries++;
+                    if (markerFails > 0) { markerFails--; throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' }); }
+                    return st.run(...a);
+                } };
                 if (chargeWrite.test(sql)) return { ...st, run: async (...a) => {
                     if (chargeFails > 0) { chargeFails--; throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' }); }
                     return st.run(...a);
@@ -330,7 +340,7 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                 return h;
             } } : k;
             const firstFails = { ...kr, reserve: async (...a) => ({ ...(await kr.reserve(...a)), settle: async () => { throw new Error('connection reset'); } }) };
-            const proc = createMonitors({ db: raceDb, search: slow, keys: firstFails, webhooks, now: clock, log: quiet, CHARGE });
+            const proc = createMonitors({ db: raceDb, search: slow, keys: firstFails, webhooks, now: clock, log: { ...quiet, error: (x) => reported.push(x) }, CHARGE });
             const monR = await proc.create(ownerR, { ...body, name }, { keyId: keyR.id });
             const before = sent.length;
             const run = await proc.runNow(ownerR, monR.id).catch((e) => ({ threw: e.message }));
@@ -339,7 +349,7 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             assert.equal(ticked, 1, `${name}: the other process's tick ran`);
             await boot().tick();
             const row = await runOf(run.id);
-            return { row: [row.status, row.error, Number(row.cost_usd), row.hold], money: await monthOf(keyR.id), events: sent.length - before, stalled };
+            return { row: [row.status, row.error, Number(row.cost_usd), row.hold], money: await monthOf(keyR.id), events: sent.length - before, stalled, markerTries, reported };
         };
         for (const [name, opts, spent] of [
             ['Unsaved-cost race lanterns', { failSave: true }, 0.02],
@@ -372,8 +382,15 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             ['Stalled rolled-back-charge lanterns', { stall: true, failCharge: 1 }, 0.02],
             ['Stalled charge-never-written lanterns', { stall: true, failCharge: Infinity }, 0.02],
             ['Stalled pre-answer rolled-back-charge lanterns', { beforeAnswer: true, failCharge: Infinity }, 0],
+            // retry-owed-marker (review of 2915b844): the charge is never written and the first write that keeps it owed
+            // on the closed run fails too (40001): that write runs again, commits, and the healthy tick charges $0.02 once.
+            // A tick before the answer still charges nothing, whatever that write would do.
+            ['Stalled owed-marker-retried lanterns', { stall: true, failCharge: Infinity, failMarker: 1 }, 0.02],
+            ['Stalled pre-answer owed-marker lanterns', { beforeAnswer: true, failCharge: Infinity, failMarker: Infinity }, 0],
         ]) {
             const r = await costRace(name, opts);
+            assert.deepEqual(r.reported, [], `${name}: nothing reported lost`);
+            if (opts.failMarker === 1) assert.equal(r.markerTries, 2, `${name}: the owed charge's write ran again once`);
             if (opts.stall) assert.deepEqual(r.stalled, { spent: 0, reserved: 0 }, `${name}: a worker gone past the timeout holds nothing`);
             assert.ok(near(r.money.spent, spent) && near(r.money.reserved, 0), `${name}: $${spent} once, nothing held: ${JSON.stringify(r.money)}`);
             // PostgreSQL's tick skips a row the run holds locked, so there the run's own end may take it (ok, one event).
@@ -383,6 +400,16 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             }
             assert.deepEqual(r.row, ['error', 'the service restarted while this run was going; the next run searches again', spent, null], `${name}: closed by the tick: ${JSON.stringify(r.row)}`);
             assert.equal(r.events, 0, `${name}: the closed run sends nothing`);
+        }
+        // retry-owed-marker, never committing: every attempt at that write fails (40001), so nothing is left to charge the
+        // answer by; the run reports it as an error, once, naming the usage row and what it owed (never a silent $0).
+        {
+            const r = await costRace('Stalled owed-marker-lost lanterns', { stall: true, failCharge: Infinity, failMarker: Infinity });
+            assert.equal(r.markerTries, 6, 'the owed charge\'s write is run again on every retryable failure');
+            assert.equal(r.reported.length, 1, JSON.stringify(r.reported));
+            assert.match(r.reported[0], /after its cut-off could not be kept for the tick: \$0\.02 on usage \S+ is not charged/);
+            assert.deepEqual(r.money, { spent: 0, reserved: 0 });
+            assert.equal(r.events, 0);
         }
         // cut-off-charge: a hold given back as a cut-off is charged by its usage id once, never past what is left of the cap,
         // and a hold settled the ordinary way (or still held) is never charged this way.
