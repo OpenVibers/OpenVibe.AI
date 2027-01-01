@@ -8,7 +8,8 @@
 // page of held runs and refuses while any hold is left; an end the database retries (after its settle, after a feed's
 // events) charges once, gives the rest of the hold back and sends once; one whose retries run out ends as an error
 // charged what its answer cost, once, holding nothing and sending nothing; and a tick from another process that comes in
-// after a run's cost save failed, or inside the settle that follows it, still charges what its answer cost, once.
+// after a run's cost save failed, inside the settle that follows it, or between a rolled-back attempt after its answer
+// and that attempt's retry, still charges what its answer cost, once.
 const assert = require('node:assert/strict');
 const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
@@ -246,6 +247,7 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // the key was charged; a settle that fails too saves the cost on the ref again, and the tick settles that. With the
         // save working the tick settles the $0.02 on the ref; a tick before the answer gives the hold back ($0). Either way
         // once, nothing held, and the closed run sends nothing.
+        // In each, the settle right after the answer fails (the original hold's), so this is the locked recovery that follows.
         // tick-during-fallback-resume: the save fails and the tick comes in inside the settle that follows, after it read
         // the hold still reserved and before it settles it. That settle holds the run's row locked, so the tick (skipping
         // the row in PostgreSQL, waiting for it in PGlite) never settles the hold at $0 under it: $0.02, once.
@@ -280,7 +282,8 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                 }
                 return h;
             } } : k;
-            const proc = createMonitors({ db: raceDb, search: slow, keys: kr, webhooks, now: clock, log: quiet, CHARGE });
+            const firstFails = { ...kr, reserve: async (...a) => ({ ...(await kr.reserve(...a)), settle: async () => { throw new Error('connection reset'); } }) };
+            const proc = createMonitors({ db: raceDb, search: slow, keys: firstFails, webhooks, now: clock, log: quiet, CHARGE });
             const monR = await proc.create(owner, { ...body, name }, { keyId: keyR.id });
             const before = sent.length;
             const run = await proc.runNow(owner, monR.id).catch((e) => ({ threw: e.message }));
@@ -309,6 +312,65 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             assert.equal(r.events, 0, `${name}: the closed run sends nothing`);
         }
         ok('a tick after a run\'s cost save failed, or inside the settle that follows, still charges what its answer cost, once');
+
+        // tick-between-cost-attempts: the run answers ($0.02 of a $0.05 hold) past the timeout, and the first transaction it
+        // then starts with its row locked is rolled back by the database (40001, thrown at the end of its callback, before
+        // its commit) and run again, as openvibe-sdk/db runs it; another process's tick runs to its end between the rollback
+        // and the retry (or just before that transaction). The answer's cost was settled on its own first, so the tick finds
+        // the hold settled and closes the run at the $0.02 the key was charged: once, nothing held, no event. A tick before
+        // the answer gives the hold back, and the late answer charges nothing: $0.
+        {
+            const lockRun = /^SELECT status(, cost_usd)? FROM search_monitor_runs WHERE id = \? FOR UPDATE$/;
+            const serialization = () => Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' });
+            const ownerT = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT';   // an owner of its own: the first one is near its monitor limit
+            const between = async (name, when) => {
+                const keyT = await keyFor(ownerT);
+                const tickProc = boot();
+                let answered = false, pending = true, locked = false, ticked = 0;
+                const tickNow = async () => { ticked++; await tickProc.tick(); };
+                const tdb = { prepare: (sql) => {
+                    const st = db.prepare(sql);
+                    if (!lockRun.test(sql)) return st;
+                    return { ...st, get: async (...a) => { locked = true; return st.get(...a); } };
+                }, tx: async (fn, o) => {
+                    if (!answered || !pending || db.inTransaction()) return db.tx(fn, o);
+                    if (when === 'before-lock') { pending = false; await tickNow(); return db.tx(fn, o); }
+                    let rolledBack = false;
+                    locked = false;
+                    try {
+                        return await db.tx(async (t) => {
+                            const out = await fn(t);
+                            if (locked && pending) { pending = false; rolledBack = true; throw serialization(); }
+                            return out;
+                        }, { ...(o || {}), retries: 0 });
+                    } catch (e) { if (!rolledBack) throw e; }
+                    await tickNow();           // the other process's tick, between the rollback and the retry
+                    return db.tx(fn, o);       // the retry
+                } };
+                const slow = { search: async () => { at += STALE_MS + 1; if (when === 'before-answer') await tickNow(); answered = true; return answer(0.02); } };
+                const proc = createMonitors({ db: tdb, search: slow, keys, webhooks, now: clock, log: quiet, CHARGE });
+                const monT = await proc.create(ownerT, { ...body, name }, { keyId: keyT.id });
+                const before = sent.length;
+                const run = await proc.runNow(ownerT, monT.id).catch((e) => ({ threw: e.message }));
+                assert.equal(run.threw, undefined, run.threw);
+                assert.equal(pending, false, `${name}: the rollback (or the tick before the lock) happened`);
+                await boot().tick();
+                const row = await runOf(run.id);
+                return { row: [row.status, row.error, Number(row.cost_usd), row.hold], money: await monthOf(keyT.id), events: sent.length - before, ticked };
+            };
+            for (const [name, when, spent, ticks] of [
+                ['Rolled-back cost lanterns', 'retry', 0.02, 1],
+                ['Pre-lock tick lanterns', 'before-lock', 0.02, 1],
+                ['Pre-answer rolled-back lanterns', 'before-answer', 0, 2],
+            ]) {
+                const r = await between(name, when);
+                assert.equal(r.ticked, ticks, `${name}: the other process's tick ran`);
+                assert.ok(near(r.money.spent, spent) && near(r.money.reserved, 0), `${name}: $${spent} once, nothing held: ${JSON.stringify(r.money)}`);
+                assert.deepEqual(r.row, ['error', 'the service restarted while this run was going; the next run searches again', spent, null], `${name}: closed by the tick: ${JSON.stringify(r.row)}`);
+                assert.equal(r.events, 0, `${name}: the closed run sends nothing`);
+            }
+        }
+        ok('a tick between a rolled-back attempt and its retry still charges what the answer cost, once');
 
         // retry-after-settle: a run answers ($0.02 of a $0.05 hold); its end settles, then the database fails it with a
         // serialization failure (40001) once, at the insert that marks what it found seen. The whole end rolls back (the
@@ -376,7 +438,8 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             assert.equal((await db.prepare('SELECT count(*)::int AS n FROM search_monitor_seen WHERE monitor_id = ?').get(monX.id)).n, 0, 'nothing marked seen');
             assert.equal((await boot().get(owner, monX.id)).runs, 1, 'counted once');
         }
-        // The recovery itself fails too (the process stops): the ref keeps the answer's cost, so the tick charges it, once.
+        // The recovery itself fails too (the process stops): the answer's cost was charged right after it came, the ref
+        // stays on the running row, and the tick past the timeout closes it at that charge, charging nothing more.
         {
             const k = await keyFor(owner);
             const f = failOnce(/INSERT INTO search_monitor_seen|SET finished_at/, Infinity);
@@ -385,7 +448,9 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             const run = await proc.runNow(owner, monY.id).catch((e) => ({ threw: e.message }));
             assert.equal(run.threw, undefined, run.threw);
             const leftRow = await runOf(run.id);
-            assert.ok(leftRow.status === 'running' && leftRow.hold && near(leftRow.hold.cost_usd, 0.02), `the ref keeps what the answer cost: ${JSON.stringify(leftRow)}`);
+            assert.ok(leftRow.status === 'running' && leftRow.hold && leftRow.hold.id, `the ref stays on the row: ${JSON.stringify(leftRow)}`);
+            const midY = await monthOf(k.id);
+            assert.ok(near(midY.spent, 0.02) && near(midY.reserved, 0), `the answer's $0.02 is charged before the end: ${JSON.stringify(midY)}`);
             at += STALE_MS + 1;
             await boot().tick();
             await boot().tick();

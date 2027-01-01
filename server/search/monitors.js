@@ -200,18 +200,26 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             failed = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
             if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
         }
-        // What the answer cost goes on the ref on the row before the run's end is written: a run whose end is never
-        // written (the database failing it on every attempt, or the process stopping here) is settled at that cost by
-        // whoever closes it, never given back as if nothing were spent. A save that fails leaves a ref without that cost,
-        // which another process's tick would settle at 0 before this run's end takes the row: the hold is then settled at
-        // what the answer cost here and now, before the end (the tick then finds it settled and reads that charge from the
-        // key's usage). A settle that fails too saves the cost on the ref once more, so the tick still settles that cost;
-        // and the end settles at it again either way. A settle moves the usage row once, so it is never charged twice.
-        // The save and that settle run with the run's row locked, as closeCutOff() and the end lock it: a tick cannot take
-        // the hold up between the settle reading it held and settling it (it would settle at 0 first, and this settle then
-        // move nothing); it skips the row, and next round finds the hold settled. Each write is a savepoint, so one that
-        // fails undoes only itself and the lock stays. A run the tick closed first has nothing left to save or settle.
-        if (hold) {
+        // What the answer cost is charged first, on its own: the original hold settles at that cost in one statement that
+        // commits by itself, before any of the run's bookkeeping. That bookkeeping runs in transactions the database may
+        // roll back and run again (40001/40P01), and another process's tick past the timeout can take the row between the
+        // rollback and the retry: it finds the hold settled and closes the run at the charge it reads from the key's
+        // usage, never at 0 from a ref whose cost a rolled-back write had put there. A tick that gave the hold back first
+        // (the run was closed before its answer) leaves this settle nothing to move: a settle moves the usage row once.
+        // A settle that fails leaves the hold held: then what the answer cost goes on the ref on the row, so a run whose
+        // end is never written (the database failing it on every attempt, or the process stopping here) is settled at
+        // that cost by whoever closes it, never given back as if nothing were spent. A save that fails leaves a ref
+        // without that cost, which another process's tick would settle at 0 before this run's end takes the row: the
+        // hold is then taken up from its ref and settled at that cost here and now, before the end (the tick then finds
+        // it settled and reads that charge from the key's usage). A settle that fails too saves the cost on the ref once
+        // more, so the tick still settles that cost; and the end settles at it again either way.
+        // That recovery runs with the run's row locked, as closeCutOff() and the end lock it: a tick cannot take the hold
+        // up between the settle reading it held and settling it (it would settle at 0 first, and this settle then move
+        // nothing); it skips the row, and next round finds the hold settled. Each write is a savepoint, so one that fails
+        // undoes only itself and the lock stays. A run the tick closed first has nothing left to save or settle.
+        const settledFirst = !!hold && await hold.settle({ cost_usd: cost })
+            .then(() => true, (e) => { log.warn(`[monitors] settle ${m.id} after its answer: ${e && e.message}`); return false; });
+        if (hold && !settledFirst) {
             const save = () => db.tx(() => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }), runId))
                 .then(() => true, (e) => { log.warn(`[monitors] cost ${m.id}: ${e.message}`); return false; });
             const settleNow = () => db.tx(async () => { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); })
@@ -228,8 +236,9 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             });
         }
         // The end of the run is one transaction with its row locked, and closeCutOff() takes the row the same way: either the
-        // tick closed it first (its hold settled at the cost on its ref, 0 before an answer) and nothing here is kept, or this run ends it, and only
-        // then are its results marked seen, its feed's records written and the run counted. The hold is settled at what the
+        // tick closed it first (at what the key was charged: the answer's cost settled above, the cost on its ref, or 0
+        // before an answer) and nothing here is kept, or this run ends it, and only then are its results marked seen, its
+        // feed's records written and the run counted. A hold still held (its settle above failed) is settled at what the
         // run cost; a settle that fails leaves the ref and that cost on the row, for the tick to settle (once) later.
         // The database may roll the whole transaction back and run it again (a serialization failure or a deadlock): every
         // attempt starts over. It takes the hold up again from its ref (the settle a rolled-back attempt made is undone, so
