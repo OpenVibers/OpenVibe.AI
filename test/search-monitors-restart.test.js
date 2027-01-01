@@ -323,6 +323,30 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             const closedY = await runOf(run.id);
             assert.deepEqual([closedY.status, Number(closedY.cost_usd), closedY.hold], ['error', 0.02, null], JSON.stringify(closedY));
         }
+        // cost-save-and-end-fail: after the $0.02 answer every write to the run fails but its link (the cost saved on the
+        // ref, the end, the recovery's end): the hold is settled at $0.02 on its own, so the healthy tick past the timeout
+        // closes the row at that charge. $0.02 spent once, nothing held, no event.
+        {
+            const k = await keyFor(owner);
+            const f = failOnce(/^UPDATE search_monitor_runs SET (?!.*RETURNING id)/, Infinity);
+            const proc = createMonitors({ db: f.db, search: pays, keys, webhooks, now: clock, log: quiet, CHARGE });
+            const monZ = await proc.create(owner, { ...body, name: 'Unsaved-cost lanterns' }, { keyId: k.id });
+            const before = sent.length;
+            const run = await proc.runNow(owner, monZ.id).catch((e) => ({ threw: e.message }));
+            assert.equal(run.threw, undefined, run.threw);
+            const leftRow = await runOf(run.id);
+            assert.ok(leftRow.status === 'running' && leftRow.hold && leftRow.hold.cost_usd == null, `the ref was linked, its cost never saved: ${JSON.stringify(leftRow)}`);
+            const mid = await monthOf(k.id);
+            assert.ok(near(mid.spent, 0.02) && near(mid.reserved, 0), `the answer's $0.02 is settled without the row: ${JSON.stringify(mid)}`);
+            at += STALE_MS + 1;
+            await boot().tick();
+            await boot().tick();
+            const closedZ = await runOf(run.id);
+            assert.deepEqual([closedZ.status, Number(closedZ.cost_usd), closedZ.hold], ['error', 0.02, null], JSON.stringify(closedZ));
+            const paidZ = await monthOf(k.id);
+            assert.ok(near(paidZ.spent, 0.02) && near(paidZ.reserved, 0), `charged $0.02 once, nothing held: ${JSON.stringify(paidZ)}`);
+            assert.equal(sent.length - before, 0, 'no event');
+        }
         ok('an end whose retries run out charges what the answer cost, once, holds nothing and sends nothing');
 
         // retry-feed-events: a Find feed's end is retried after its records (and their webhooks) were written: the events

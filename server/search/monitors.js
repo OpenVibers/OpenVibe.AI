@@ -276,8 +276,9 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
     /** A run whose end the database failed on every attempt (its retries used up): nothing it found is kept or sent, and
      *  nothing a failed attempt queued is sent. Its row, locked as the end and the tick lock it, ends as an error at what
      *  the answer cost, and its hold is settled at that cost; a settle that fails leaves the ref and that cost on the row
-     *  for the tick. This failing too leaves the row running with the ref and its cost (written before the end), so
-     *  the tick past the timeout settles it at that cost. It never throws. */
+     *  for the tick. This failing too leaves the row running with its ref, and the hold is settled at that cost on its
+     *  own (the cost written on the ref before the end may have failed as well), so the tick past the timeout closes the
+     *  row at the charge it reads from the key's usage. It never throws. */
     async function ended(m, runId, started, hold, cost, cause) {
         const why = `the run's end could not be written: ${String((cause && cause.message) || 'unknown').slice(0, 200)}`;
         log.warn(`[monitors] end ${m.id}: ${cause && cause.message}`);
@@ -299,6 +300,14 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             });
         } catch (e) {
             log.warn(`[monitors] end ${m.id} left for the tick: ${e && e.message}`);
+            // The row keeps running with its ref, and the cost may not be on it (its save can have failed too): the hold is
+            // settled here at what the answer cost, on its own, so the tick past the timeout finds it settled and reads that
+            // charge from the key's usage instead of giving the hold back as if nothing were spent. A hold the tick settled
+            // first is no longer held, and a settle moves the usage row once, so it is never charged twice.
+            if (hold) {
+                try { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); }
+                catch (e2) { log.warn(`[monitors] settle ${m.id} left for the tick: ${e2 && e2.message}`); }
+            }
             return { id: runId, status: 'error', new_count: 0, cost_usd: usd(cost), error: why };
         }
     }
