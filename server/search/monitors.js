@@ -174,7 +174,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         const started = now();
         await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) VALUES (?, ?, ?, 'running')").run(runId, m.id, iso(started));
         const body = { ...(typeof m.search === 'string' ? JSON.parse(m.search) : m.search), cache: false };
-        let hold = null, cost = 0, out = null, error = null;
+        let hold = null, cost = 0, out = null, failed = null;
         try {
             if (m.key_id && keys) {
                 const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(m.key_id);
@@ -197,20 +197,28 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             out = await search.search('web', body, { subject: m.owner_subject, ...(hold ? { budget: hold.amount } : {}) });
             cost = await settledCharge(out, CHARGE);
         } catch (err) {
-            error = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
+            failed = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
             if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
         }
         // The end of the run is one transaction with its row locked, and closeCutOff() takes the row the same way: either the
         // tick closed it first (its hold given back at no charge) and nothing here is kept, or this run ends it, and only
         // then are its results marked seen, its feed's records written and the run counted. The hold is settled at what the
         // run cost; a settle that fails leaves the ref and that cost on the row, for the tick to settle (once) later.
-        const told = [];   // a feed's webhooks, sent once the transaction has committed
+        // The database may roll the whole transaction back and run it again (a serialization failure or a deadlock): every
+        // attempt starts over. It takes the hold up again from its ref (the settle a rolled-back attempt made is undone, so
+        // the hold is held again, and a hold object that settled once never settles twice), and what it would send, its
+        // error and its ref are its own, so nothing a rolled-back attempt queued is ever sent.
+        let told = [];   // a feed's webhooks, sent once the transaction has committed: the last attempt's only
         const end = await db.tx(async () => {
+            const queued = [];
+            told = queued;
+            let error = failed;
             const still = await db.prepare('SELECT status, cost_usd FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
             const won = !!still && still.status === 'running';
             let owed = null;
             if (hold) {
-                await db.tx(() => hold.settle({ cost_usd: cost })).catch((e) => {
+                // null: no longer held (the tick gave it back, or it settled), so there is nothing to charge.
+                await db.tx(async () => { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); }).catch((e) => {
                     log.warn(`[monitors] settle ${m.id}: ${e.message}`);
                     if (won) owed = { ...hold.ref, cost_usd: usd(cost) };
                 });
@@ -231,11 +239,11 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             // Its records failing, or its facts step not running, is the run failing (it was paid for and learned nothing), never ok.
             let feed = null;
             if (out && m.feed) {
-                const later = webhooks && typeof webhooks.findFeed === 'function' ? { findFeed: async (x) => { told.push(x); return 1; } } : null;
+                const later = webhooks && typeof webhooks.findFeed === 'function' ? { findFeed: async (x) => { queued.push(x); return 1; } } : null;
                 feed = await db.tx(() => absorb(db, m, out.results, runId, started, { webhooks: later, log, now })).catch((e) => {
                     log.warn(`[monitors] feed ${m.id}: ${e.message}`);
                     error = error || `the feed's records could not be written: ${String((e && e.message) || 'unknown').slice(0, 200)}`;
-                    told.length = 0;
+                    queued.length = 0;
                     return null;
                 });
                 const facts = (out.receipt && Array.isArray(out.receipt.steps) ? out.receipt.steps : []).find((x) => x && x.step === 'summaries');

@@ -5,12 +5,14 @@
 // kept or sent and not charged; a run made by an older release (no ref) closes too; a give-back that fails leaves the
 // run for the next round; and deleting the monitor gives the hold back first. A hold and its ref commit together; a settle
 // that fails keeps the ref and the run's cost for the tick; a tick and a run's end never both end it; a delete reads every
-// page of held runs and refuses while any hold is left.
+// page of held runs and refuses while any hold is left; an end the database retries (after its settle, after a feed's
+// events) charges once, gives the rest of the hold back and sends once.
 const assert = require('node:assert/strict');
 const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
 const { CHARGE } = require('../server/search');
 const { createMonitors, STALE_MS } = require('../server/search/monitors');
+const { createFindFeeds } = require('../server/search/find-feeds');
 const { safeError } = require('../server/actions/items');
 
 const quiet = { warn() {}, log() {}, error() {} };
@@ -180,7 +182,9 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // cost stay on its row, and the next tick settles that cost, once; a settle that works charges once and leaves nothing.
         const keyB = await keyFor(owner);
         const pays = { search: async () => answer(0.02) };
-        const flaky = { ...keys, reserve: async (...a) => { const h = await keys.reserve(...a); return { ...h, settle: async () => { throw new Error('connection reset'); } }; } };
+        // The run's end settles a hold it takes up from its ref, so the settle fails whichever way the hold is reached.
+        const failing = (h) => h && { ...h, settle: async () => { throw new Error('connection reset'); } };
+        const flaky = { ...keys, reserve: async (...a) => failing(await keys.reserve(...a)), resume: async (ref) => failing(await keys.resume(ref)) };
         const flakyProc = boot(pays, flaky);
         const monB = await flakyProc.create(owner, { ...body, name: 'Settle lanterns' }, { keyId: keyB.id });
         const settledLater = await flakyProc.runNow(owner, monB.id);
@@ -233,6 +237,64 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         const paidD = await monthOf(keyD.id);
         assert.ok(near(paidD.spent, 0.02) && near(paidD.reserved, 0), JSON.stringify(paidD));
         ok('a tick that comes in while a run ends never leaves what it found marked seen on a closed run');
+
+        // retry-after-settle: a run answers ($0.02 of a $0.05 hold); its end settles, then the database fails it with a
+        // serialization failure (40001) once, at the insert that marks what it found seen. The whole end rolls back (the
+        // settle with it) and runs again: the second attempt settles again from the ref, so the key is charged $0.02 once and
+        // nothing stays held, and the run is kept, sent and counted once. Without the failure the totals are the same.
+        const failOnce = (pattern) => {
+            let left = 1;
+            const fail = () => { if (left > 0) { left--; throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' }); } };
+            return { left: () => left, db: { tx: (fn, o) => db.tx(fn, o), prepare: (sql) => {
+                const st = db.prepare(sql);
+                if (!pattern.test(sql)) return st;
+                return { get: async (...a) => { fail(); return st.get(...a); }, all: (...a) => st.all(...a), run: async (...a) => { fail(); return st.run(...a); } };
+            } } };
+        };
+        const retried = async (name, pattern) => {
+            const k = await keyFor(owner);
+            const f = pattern ? failOnce(pattern) : null;
+            const proc = createMonitors({ db: f ? f.db : db, search: pays, keys, webhooks, now: clock, log: quiet, CHARGE });
+            const monR = await proc.create(owner, { ...body, name }, { keyId: k.id });
+            const before = sent.length;
+            const run = await proc.runNow(owner, monR.id);
+            if (f) assert.equal(f.left(), 0, 'the failure was thrown');
+            await boot().tick();
+            const row = await runOf(run.id);
+            return { run: [run.status, run.new_count, run.cost_usd], row: [row.status, Number(row.cost_usd), row.hold], money: await monthOf(k.id),
+                events: sent.length - before, runs: (await boot().get(owner, monR.id)).runs,
+                seen: (await db.prepare('SELECT count(*)::int AS n FROM search_monitor_seen WHERE monitor_id = ?').get(monR.id)).n };
+        };
+        const plain = await retried('Unretried lanterns', null);
+        const again = await retried('Retried lanterns', /INSERT INTO search_monitor_seen/);
+        assert.ok(near(again.money.spent, 0.02) && near(again.money.reserved, 0), `a retried end charges $0.02 once and holds nothing: ${JSON.stringify(again.money)}`);
+        assert.deepEqual(again.run, ['ok', 1, 0.02]);
+        assert.deepEqual(again.row, ['ok', 0.02, null]);
+        assert.deepEqual([again.events, again.runs, again.seen], [1, 1, 1], 'one event, counted once, seen once');
+        assert.ok(near(plain.money.spent, 0.02) && near(plain.money.reserved, 0));
+        assert.deepEqual({ ...again, money: null }, { ...plain, money: null }, 'the same as a run whose end never retried');
+        ok('an end the database retries after its settle charges once and gives the rest of the hold back');
+
+        // retry-feed-events: a Find feed's end is retried after its records (and their webhooks) were written: the events
+        // the rolled-back attempt queued are never sent, only the last attempt's, once each.
+        const feedTold = [];
+        const feedHooks = { emit: async () => {}, findFeed: async (x) => { feedTold.push(x); return 1; } };
+        const feedPays = { search: async () => Object.defineProperty({ results: [{ url: 'https://example.org/lantern-fair', title: 'Lantern fair', summary: { fair: 'Lisbon lantern fair' } }] }, CHARGE, { value: 0 }) };
+        const feedRun = async (pattern) => {
+            const f = pattern ? failOnce(pattern) : null;
+            const mons = createMonitors({ db: f ? f.db : db, search: feedPays, keys, webhooks: feedHooks, now: clock, log: quiet, CHARGE, feeds: true });
+            const ff = createFindFeeds({ db, monitors: mons });
+            const made = await ff.create(owner, { name: `Lantern fairs ${pattern ? 'retried' : 'plain'}`, subject: 'Lantern fairs in Lisbon', fields: { fair: { type: 'text' } }, key: ['fair'], every: '1d' });
+            const before = feedTold.length;
+            const r = await ff.runNow(owner, made.id);
+            if (f) assert.equal(f.left(), 0, 'the failure was thrown');
+            return { status: r.status, feed: r.feed, events: feedTold.slice(before).map((x) => x.event.type) };
+        };
+        const feedPlain = await feedRun(null);
+        const feedAgain = await feedRun(/UPDATE search_monitor_runs SET finished_at/);
+        assert.deepEqual(feedPlain, { status: 'ok', feed: { new: 1, changed: 0, ending: 0 }, events: ['new'] }, JSON.stringify(feedPlain));
+        assert.deepEqual(feedAgain, feedPlain, 'a retried end sends what one end sends, once');
+        ok('a retried end sends only its last attempt\'s feed events');
 
         // delete-pages: older runs without a ref fill whole pages before a paid run a stopped process left; deleting the
         // monitor gives every hold back (199, 200, 201 of them), and refuses, keeping the monitor and the ref, while one cannot.
