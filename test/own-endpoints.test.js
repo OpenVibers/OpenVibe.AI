@@ -1445,6 +1445,56 @@ t.test('a start cut off by a restart, then stopped before recovery: the rent is 
     } finally { await h.stop(); await billing.close(); }
 });
 
+t.test('a start cut off by a restart, stopped, and a restart between the destroy and afterDestroy: the next pass links the rent and settles it once', async () => {
+    const billing = await fakeBilling();
+    const { h, id, rent } = await cutAfterRent(billing);
+    try {
+        now += 60_000;
+        assert.strictEqual((await h.ownEndpoints.stop(PERSON, id)).status, 'stopping');
+        // the provisioner persists the rent destroyed with its spend, then the process stops before afterDestroy runs
+        // (the pass's own finishStop dies with it, so only the provisioner's half runs)
+        h.gpus.attachEndpoints({ ...h.ownEndpoints, afterDestroy: async () => { throw new Error('the process stopped'); } });
+        await h.gpus.destroyEndpoint(id, 'the owner stopped it', { actor: 'user:' + PERSON });
+        h.gpus.attachEndpoints(h.ownEndpoints);
+        const gone = await h.db.prepare('SELECT * FROM gpu_instances WHERE id = ?').get(rent.id);
+        assert.strictEqual(gone.status, 'destroyed');
+        assert.ok(BigInt(gone.spent_nano) > 0n, 'the rent cost something');
+        const cut = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(cut.instance_id, null, 'afterDestroy never linked it');
+        assert.strictEqual(cut.status, 'stopping');
+        // the next pass after the restart
+        await h.ownEndpoints.tick();
+        const done = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(done.status, 'stopped');
+        assert.strictEqual(done.instance_id, rent.id, 'the destroyed rent is linked');
+        assert.deepStrictEqual(billing.releases, [], 'the hold is not released as if it never ran');
+        const settled = [...billing.settlements.values()];
+        assert.strictEqual(settled.length, 1, 'settled once');
+        assert.strictEqual(String(done.charged_nano), await rentCost(h, id), 'the seconds it ran are charged');
+        assert.strictEqual(billing.held, 0n);
+        await h.ownEndpoints.tick();
+        assert.strictEqual([...billing.settlements.values()].length, 1, 'a later pass does not settle again');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('a start cut off by a restart, stopped, with no rent at all: the stop releases the hold', async () => {
+    const billing = await fakeBilling();
+    const { h, id } = await cutAfterRent(billing);
+    try {
+        // as if the rent were never made: the row claimed and held, nothing at the marketplace
+        await h.db.prepare('UPDATE gpu_instances SET own_endpoint_id = NULL WHERE own_endpoint_id = ?').run(id);
+        now += 60_000;
+        assert.strictEqual((await h.ownEndpoints.stop(PERSON, id)).status, 'stopping');
+        await h.ownEndpoints.tick();
+        const done = await h.db.prepare('SELECT * FROM own_endpoints WHERE id = ?').get(id);
+        assert.strictEqual(done.status, 'stopped');
+        assert.strictEqual(done.instance_id, null);
+        assert.strictEqual([...billing.settlements.values()].length, 0, 'nothing is charged');
+        assert.strictEqual(billing.releases.length, 1, 'the hold is released');
+        assert.strictEqual(billing.held, 0n);
+    } finally { await h.stop(); await billing.close(); }
+});
+
 t.test('a row the release before turned on without its rent: the next pass links it, the owner reaches it, and its seconds settle', async () => {
     const billing = await fakeBilling();
     const { h, m, id, rent } = await cutAfterRent(billing);

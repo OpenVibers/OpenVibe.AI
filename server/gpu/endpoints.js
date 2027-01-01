@@ -461,6 +461,9 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         // A rent whose owner deleted their account has no subject any more (server/account-data.js): AI stops it.
         if (inst) await gpus.destroyEndpoint(row.id, 'the owner stopped it', { actor: row.subject ? 'user:' + row.subject : 'service:ai' }).catch(() => null);
         if (await liveFor(row.id)) return Boolean(inst);
+        // A rent given back with no rent on the row (a start cut off by a restart, then a restart between the
+        // provisioner's destroy and its afterDestroy): it is linked first, so its seconds settle instead of a release.
+        if (!row.instance_id) await linkLatestRent(row.id, 'stopping');
         await markStopped(row.id);
         await settle(await rowById(row.id)).catch(() => null);
         return Boolean(inst);
