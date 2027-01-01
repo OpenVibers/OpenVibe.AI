@@ -202,10 +202,18 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         }
         // What the answer cost goes on the ref on the row before the run's end is written: a run whose end is never
         // written (the database failing it on every attempt, or the process stopping here) is settled at that cost by
-        // whoever closes it, never given back as if nothing were spent.
+        // whoever closes it, never given back as if nothing were spent. A save that fails leaves a ref without that cost,
+        // which another process's tick would settle at 0 before this run's end takes the row: the hold is then settled at
+        // what the answer cost here and now, before the end (the tick then finds it settled and reads that charge from the
+        // key's usage). A settle that fails too saves the cost on the ref once more, so the tick still settles that cost;
+        // and the end settles at it again either way. A settle moves the usage row once, so it is never charged twice.
         if (hold) {
-            await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }), runId)
-                .catch((e) => log.warn(`[monitors] cost ${m.id}: ${e.message}`));
+            const save = () => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }), runId)
+                .then(() => true, (e) => { log.warn(`[monitors] cost ${m.id}: ${e.message}`); return false; });
+            if (!(await save())) {
+                try { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); }
+                catch (e) { log.warn(`[monitors] settle ${m.id} after its cost save failed: ${e && e.message}`); await save(); }
+            }
         }
         // The end of the run is one transaction with its row locked, and closeCutOff() takes the row the same way: either the
         // tick closed it first (its hold settled at the cost on its ref, 0 before an answer) and nothing here is kept, or this run ends it, and only

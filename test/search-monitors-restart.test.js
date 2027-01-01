@@ -7,7 +7,8 @@
 // that fails keeps the ref and the run's cost for the tick; a tick and a run's end never both end it; a delete reads every
 // page of held runs and refuses while any hold is left; an end the database retries (after its settle, after a feed's
 // events) charges once, gives the rest of the hold back and sends once; one whose retries run out ends as an error
-// charged what its answer cost, once, holding nothing and sending nothing.
+// charged what its answer cost, once, holding nothing and sending nothing; and a tick from another process that comes in
+// after a run's cost save failed still charges what its answer cost, once.
 const assert = require('node:assert/strict');
 const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
@@ -238,6 +239,50 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         const paidD = await monthOf(keyD.id);
         assert.ok(near(paidD.spent, 0.02) && near(paidD.reserved, 0), JSON.stringify(paidD));
         ok('a tick that comes in while a run ends never leaves what it found marked seen on a closed run');
+
+        // tick-after-cost-save-failure: a run answers ($0.02) past the timeout (longSearch), and another process's tick comes
+        // in after it saved (or failed to save) that cost on its ref and before its end starts. A save that fails once is
+        // followed by a settle at that cost right away, so the tick finds the hold settled and closes the run at the $0.02
+        // the key was charged; a settle that fails too saves the cost on the ref again, and the tick settles that. With the
+        // save working the tick settles the $0.02 on the ref; a tick before the answer gives the hold back ($0). Either way
+        // once, nothing held, and the closed run sends nothing.
+        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false } = {}) => {
+            const keyR = await keyFor(owner);
+            const tickProc = boot();
+            let saveFails = failSave ? 1 : 0, armed = false, ticked = 0;
+            const cost = /^UPDATE search_monitor_runs SET hold = \? WHERE id = \? AND status = 'running'$/;
+            const raceDb = { tx: async (fn, o) => { if (armed) { armed = false; ticked++; await tickProc.tick(); } return db.tx(fn, o); }, prepare: (sql) => {
+                const st = db.prepare(sql);
+                if (!cost.test(sql)) return st;
+                return { ...st, run: async (...a) => {
+                    if (!beforeAnswer) armed = true;
+                    if (saveFails > 0) { saveFails--; throw new Error('connection reset'); }
+                    return st.run(...a);
+                } };
+            } };
+            const slow = { search: async () => { at += STALE_MS + 1; if (beforeAnswer) { ticked++; await tickProc.tick(); } return answer(0.02); } };
+            const proc = createMonitors({ db: raceDb, search: slow, keys: k, webhooks, now: clock, log: quiet, CHARGE });
+            const monR = await proc.create(owner, { ...body, name }, { keyId: keyR.id });
+            const before = sent.length;
+            const run = await proc.runNow(owner, monR.id).catch((e) => ({ threw: e.message }));
+            assert.equal(run.threw, undefined, run.threw);
+            assert.equal(ticked, 1, `${name}: the other process's tick ran`);
+            await boot().tick();
+            const row = await runOf(run.id);
+            return { row: [row.status, row.error, Number(row.cost_usd), row.hold], money: await monthOf(keyR.id), events: sent.length - before };
+        };
+        for (const [name, opts, spent] of [
+            ['Unsaved-cost race lanterns', { failSave: true }, 0.02],
+            ['Unsaved-cost unsettled race lanterns', { failSave: true, k: { ...keys, resume: async (ref) => { const h = await keys.resume(ref); return h && { ...h, settle: async () => { throw new Error('connection reset'); } }; } } }, 0.02],
+            ['Saved-cost race lanterns', {}, 0.02],
+            ['Unanswered race lanterns', { beforeAnswer: true }, 0],
+        ]) {
+            const r = await costRace(name, opts);
+            assert.ok(near(r.money.spent, spent) && near(r.money.reserved, 0), `${name}: $${spent} once, nothing held: ${JSON.stringify(r.money)}`);
+            assert.deepEqual(r.row, ['error', 'the service restarted while this run was going; the next run searches again', spent, null], `${name}: closed by the tick: ${JSON.stringify(r.row)}`);
+            assert.equal(r.events, 0, `${name}: the closed run sends nothing`);
+        }
+        ok('a tick after a run\'s cost save failed still charges what its answer cost, once');
 
         // retry-after-settle: a run answers ($0.02 of a $0.05 hold); its end settles, then the database fails it with a
         // serialization failure (40001) once, at the insert that marks what it found seen. The whole end rolls back (the
