@@ -161,9 +161,12 @@ function namedBy(name, maker, given) {
 const GAP = '\ue000';
 // A count is no model number either, wherever the price is, or with none: a number a counter follows ("2色", "3 サイズ",
 // "2足"), in any script, and one an opening bracket holds before a word that counts ("(2 colours)", "(90 sizes)"). Outside a
-// bracket an English count word is left alone, since it may be the model's own ("the Air Max 90 colourways"). A counter
-// word a colon and a value follow labels a field and counts nothing: the 2 of "Sonic Boots 2 サイズ: 26cm" is the model's.
-const COUNTED = /(?<!\p{N})\p{N}+\s?(?:色|カラー|サイズ|種類|種|足|点|個|枚|着)(?!\p{L}*\s?[:：]\s*[\p{L}\p{N}])|(?<=[([]\s?)\p{N}+\s?(?:colou?r(?:way)?s?|sizes?|pairs?|pcs|pieces?|styles?|variants?)(?!\p{L})/giu;
+// bracket an English count word is left alone, since it may be the model's own ("the Air Max 90 colourways"). Outside a
+// bracket, a counter word a colon and a value follow labels a field and counts nothing: the 2 of "Sonic Boots 2 サイズ:
+// 26cm" is the model's. Inside one the number is a count whatever follows: the 2 of "（2色：赤・黒）" is two colours.
+const COUNTER = '(?:色|カラー|サイズ|種類|種|足|点|個|枚|着)';
+const COUNTED = new RegExp(`(?<=[([]\\s?(?:全\\s?)?)\\p{N}+\\s?${COUNTER}|(?<!\\p{N})\\p{N}+\\s?${COUNTER}(?!\\p{L}*\\s?[:：]\\s*[\\p{L}\\p{N}])`
+    + '|(?<=[([]\\s?)\\p{N}+\\s?(?:colou?r(?:way)?s?|sizes?|pairs?|pcs|pieces?|styles?|variants?)(?!\\p{L})', 'giu');
 /** A text with its prices and counts taken out (withoutPrices, COUNTED); gap stands where one was (a space unless asked). */
 const withoutAmounts = (raw, gap = ' ') => withoutPrices(raw, gap).replace(COUNTED, gap);
 /** namePieces of a text, with null where a price was taken out. */

@@ -192,6 +192,19 @@ const PAGES = {
     }
     ok('model-before-size-label: a number before a field label with a colon and value is the model number, a count beside it is none');
 
+    // count-with-values: a count a bracket holds stays a count when a colon and its values follow, listed or not; the
+    // model's own number before the bracket still names it (ソニック ブーツ 2（2色：赤・黒） is a Sonic Boots 2 in two colours).
+    for (const [text, want] of [
+        ['ソニック ブーツ 3 / ソニック ブーツ（1色：赤）', false], ['ソニック ブーツ 3 / ソニック ブーツ（2色：赤・黒）', false],
+        ['ソニック ブーツ 3 / ソニック ブーツ（3色：赤・黒・白）', false], ['ソニック ブーツ 3 / ソニック ブーツ（全2色：赤・黒）', false],
+        ['Sonic Boots 3 / Sonic Boots (2 colours: red, black)', false],
+        ['ソニック ブーツ 3 / ソニック ブーツ 2（2色：赤・黒）', true], ['ソニック ブーツ 3 / ソニック ブーツ 2 サイズ：26cm', true],
+    ]) {
+        assert.equal(found('Sonic Boots 2', text), want, `count-with-values: ${text}`);
+        assert.equal(namedBy('Sonic Boots 2', '', text), want, `count-with-values: the link given, ${text}`);
+    }
+    ok('count-with-values: a bracketed count with a colon and its colours is no model number; a model before it is');
+
     // ── A whole find over recorded pages and a recorded model ──
     let answer = null;
     const fetchImpl = async (url) => {
