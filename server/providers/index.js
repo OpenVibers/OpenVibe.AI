@@ -3145,14 +3145,20 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // into it) steps behind the ones that answer in time, for a caller who waits; a call that may wait keeps it in
         // its place, with its longer limit. The order among the rest is kept, so free stays first among them. The host's
         // own models are never moved. After a pause one call at a time tries it in its place again (slow-offers.js).
+        // Stepping back never costs it a call it had: one that stood within the chain's attempt budget in its own place
+        // is still asked after the budget is spent on the ones ahead of it (`pastBudget`, checked in the loop below).
+        const pastBudget = new Set();
         if (personWaits && !ctx.routePin && !uncensored && list.length > 1) {
             const inTime = [], back = [];
-            for (const c of list) {
+            for (const [at, c] of list.entries()) {
                 const rec = await registry.getProvider(c.provider).catch(() => null);
                 const m = c.model || (rec && rec.default_model) || null;
-                (rec && !isLocalModel(rec) && routeSpeed.behind(route.key, c.provider, m) ? back : inTime).push(c);
+                const behind = rec && !isLocalModel(rec) && routeSpeed.behind(route.key, c.provider, m);
+                (behind ? back : inTime).push(c);
+                if (behind && at < maxAttempts) pastBudget.add(c);
             }
             if (back.length && inTime.length) list = [...inTime, ...back];
+            else pastBudget.clear();
         }
         // A person who waits (an interactive run the router may move on) is not kept on one slow model: is there a later
         // offer that may still take this run? Read-only, every check the loop below makes before it calls an offer, in
@@ -3331,8 +3337,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'busy' });
                 continue;
             }
-            // L36 Y7: the fallback chain stops after three providers.
-            if (attemptsMade >= maxAttempts) break;
+            // L36 Y7: the fallback chain stops after three providers. A candidate stepped back for being slow that stood
+            // within those three in its own place is still asked (pastBudget, above).
+            if (attemptsMade >= maxAttempts && !pastBudget.has(c)) {
+                if (list.slice(i + 1).some((x) => pastBudget.has(x))) continue;
+                break;
+            }
             // The caller's local budget, decided with the claim (no await in between): work that waited for its turn, or
             // was handed the slot while a sibling still holds the other lane, is counted with that sibling's time.
             const localClaim = local ? localShare.claim(ctx) : null;

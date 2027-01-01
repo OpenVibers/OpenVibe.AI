@@ -512,7 +512,7 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
     }
 
     // ── Costs (24 h / 7 d) and savings (7 d) ───────────────────
-    const blankProvider = (provider) => ({ provider, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0, failures: 0, failed: 0, stepped_in: 0, by_model: [] });
+    const blankProvider = (provider) => ({ provider, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0, failures: 0, failed: 0, stepped_in: 0, attempts_failed: 0, by_model: [] });
     async function costs(window = '7d') {
         const days = window === '24h' ? 1 : 7;
         const sinceDay = new Date(clock.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
@@ -527,23 +527,29 @@ function createOwnerConfig({ db, registry, clock = { now: () => Date.now() } } =
             byProvider.set(r.provider_key, p);
         }
         const since = new Date(clock.now() - days * 86400000).toISOString();
-        // An attempt that timed out or failed is `stepped_in` when a later attempt of the same run answered (another
-        // provider, or the same one again): the caller got an answer. It is `failed` when nothing after it in its run
-        // answered: the caller got an error. `failures` stays both together, as before. Old rows are read as they are.
+        // An attempt that timed out or failed is `stepped_in` when a later attempt of the same call answered (another
+        // provider, or the same one again): the caller got an answer. The same call is the same run, operation, route
+        // and prompt (the pool logs one prompt_hash for every attempt of a call); another call of that run (a deep
+        // dive's next page, its capture rows, one of three read at once) never answers for it. It is `failed` when
+        // nothing after it answered that call: the caller got an error. A row that cannot be tied to its call (no run,
+        // no prompt hash) stays failed, as every failure was before. `failures` is `failed`, the number the owner's
+        // page shows as "failed"; `attempts_failed` is both together.
         let failures = [];
         try {
             failures = await db.prepare(`SELECT rq.provider_key, rq.model_key,
-                    COUNT(*) FILTER (WHERE EXISTS (SELECT 1 FROM requests nx WHERE nx.run_id = rq.run_id AND nx.seq > rq.seq AND nx.status = 'ok'))::bigint AS stepped_in,
+                    COUNT(*) FILTER (WHERE rq.run_id IS NOT NULL AND rq.prompt_hash IS NOT NULL AND EXISTS (SELECT 1 FROM requests nx
+                        WHERE nx.run_id = rq.run_id AND nx.seq > rq.seq AND nx.status = 'ok' AND nx.operation = rq.operation
+                            AND nx.route_key IS NOT DISTINCT FROM rq.route_key AND nx.prompt_hash = rq.prompt_hash))::bigint AS stepped_in,
                     COUNT(*)::bigint AS n
                 FROM requests rq WHERE rq.created_at >= ? AND rq.status IN ('error', 'timeout') GROUP BY rq.provider_key, rq.model_key`).all(since);
         } catch { failures = []; }
         for (const f of failures) {
             const p = byProvider.get(f.provider_key) || blankProvider(f.provider_key);
             const n = Number(f.n), steppedIn = Number(f.stepped_in) || 0;
-            p.failures += n; p.stepped_in += steppedIn; p.failed += n - steppedIn;
+            p.attempts_failed += n; p.stepped_in += steppedIn; p.failed += n - steppedIn; p.failures = p.failed;
             let m = p.by_model.find((x) => x.model === f.model_key);
             if (!m) { m = { model: f.model_key, calls: 0, cost: 0, tokens_in: 0, tokens_out: 0 }; p.by_model.push(m); }
-            m.failures = (m.failures || 0) + n; m.stepped_in = (m.stepped_in || 0) + steppedIn; m.failed = (m.failed || 0) + n - steppedIn;
+            m.attempts_failed = (m.attempts_failed || 0) + n; m.stepped_in = (m.stepped_in || 0) + steppedIn; m.failed = (m.failed || 0) + n - steppedIn; m.failures = m.failed;
             byProvider.set(f.provider_key, p);
         }
         return { since: sinceDay, window: days === 1 ? '24h' : '7d', by_provider: [...byProvider.values()].map((p) => ({ ...p, by_model: p.by_model.sort((a, b) => b.cost - a.cost) })) };

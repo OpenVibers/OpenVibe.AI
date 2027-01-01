@@ -18,6 +18,7 @@ let h, slow, fast;
 let mode = 'late';   // the slow offer: 'late' (1.7 s) | 'quick' (50 ms) | 'hang' (past the 2 s limit) | 'held' (until let go)
 let onSlowCall = null;
 let letGo = null;
+let down = false;   // the quick ones answer 500
 
 async function routeTo(key) {
     const r = await request(h.base, 'POST', `/api/v1/routes/${key}/versions`, { tok: admin, body: { primary: { provider: 'slowfree', model: 'gemma-sim' }, fallbacks: [{ provider: 'quick' }], timeout_ms: 2000 } });
@@ -49,7 +50,7 @@ t.test('boot: a slow free offer first, a quick one next', async () => {
         else await wait(mode === 'hang' ? 2300 : mode === 'late' ? 1700 : 50);
         return { text: 'slow answer', model: 'gemma-sim', usage: { input: 3, output: 2 } };
     });
-    fast = await seamServer(() => ({ text: 'quick answer', model: 'quick-sim', usage: { input: 3, output: 2 } }));
+    fast = await seamServer(() => (down ? { status: 500, body: { error: 'down' } } : { text: 'quick answer', model: 'quick-sim', usage: { input: 3, output: 2 } }));
     // The first-answer limit is off here, so only the step back decides the order.
     h = await boot({ clock, env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '0', AI_BREAKER_FAILURES: '50', AI_FIRST_ANSWER_MS: '0', AI_STEP_BACK_PAUSE_MS: String(PAUSE) } });
     for (const [key, up] of [['slowfree', slow], ['quick', fast]]) {
@@ -127,28 +128,70 @@ t.test('measured per route: the same model on another route keeps its place', as
     assert.strictEqual(r.provider, 'slowfree');
 });
 
-t.test('What it cost: an attempt another one answered after is stepped_in; one nobody answered after is failed', async () => {
+t.test('stepped back, and the quick ones ahead of it use up the three attempts: it is still asked, as it was before', async () => {
+    // 2027-01-01 review: the chain stops after three attempts. Behind three quick offers that all answered 500, the
+    // stepped-back one was never asked and the caller got provider.unavailable; in its own place it was asked first.
+    const more = [];
+    for (const key of ['quick2', 'quick3']) {
+        const up = await seamServer(() => (down ? { status: 500, body: { error: 'down' } } : { text: 'quick answer', model: 'quick-sim', usage: { input: 3, output: 2 } }));
+        more.push(up);
+        const p = await request(h.base, 'POST', '/api/v1/providers', { tok: admin, body: { key, kind: 'http', auth_mode: 'none', base_url: up.url, capabilities: ['chat', 'generate', 'json'], timeout_ms: 2000 } });
+        assert.strictEqual(p.status, 201, p.text);
+    }
+    try {
+        const r = await request(h.base, 'POST', '/api/v1/routes/test.budget/versions', { tok: admin, body: { primary: { provider: 'slowfree', model: 'gemma-sim' }, fallbacks: [{ provider: 'quick' }, { provider: 'quick2' }, { provider: 'quick3' }], timeout_ms: 2000 } });
+        assert.strictEqual(r.status, 201, r.text);
+        const route = await h.registry.resolveRoute('test.budget');
+        await makeSlow(route);
+        mode = 'quick';
+        const behind = await ask(route);
+        assert.strictEqual(behind.slowCalls, 0, 'stepped back');
+        down = true;
+        const out = await ask(route).then((x) => x, (e) => ({ error: e.code || e.message }));
+        assert.strictEqual(out.provider, 'slowfree', JSON.stringify(out.error || (out.out && out.out.tried)));
+        assert.strictEqual(out.slowCalls, 1);
+    } finally {
+        down = false;
+        for (const up of more) await up.close();
+    }
+});
+
+t.test('What it cost: an attempt a later one of the same call answered after is stepped_in; anything else is failed', async () => {
     const at = new Date(clock.now() - 60000).toISOString();
     const run = (id, status) => h.db.prepare(`INSERT INTO runs (id, workflow_key, workflow_version, status, requester_type, requester_id, input, input_hash, created_at)
         VALUES (?, 'test.wf', 1, ?, 'service', 'live', '{}', 'h', ?)`).run(id, status, at);
-    const req = (runId, seq, provider, model, status) => h.db.prepare(`INSERT INTO requests (run_id, seq, operation, provider_key, model_key, status, latency_ms, created_at)
-        VALUES (?, ?, 'generate', ?, ?, ?, 30042, ?)`).run(runId, seq, provider, model, status, at);
+    const req = (runId, seq, provider, model, status, prompt = 'p1', operation = 'generate') => h.db.prepare(`INSERT INTO requests (run_id, seq, operation, provider_key, model_key, route_key, prompt_hash, status, latency_ms, created_at)
+        VALUES (?, ?, ?, ?, ?, 'default.json', ?, ?, 30042, ?)`).run(runId, seq, operation, provider, model, prompt, status, at);
     await run('run_stepped', 'succeeded');
-    await req('run_stepped', 0, 'gemsim', 'gemma-a', 'timeout');
-    await req('run_stepped', 1, 'gemsim', 'gemma-b', 'error');
+    await req('run_stepped', 0, 'gemsim', 'gemma-a', 'timeout');   // stepped in: seq 2 answered the same call
+    await req('run_stepped', 1, 'gemsim', 'gemma-b', 'error');     // stepped in
     await req('run_stepped', 2, 'othersim', 'm', 'ok');
     await run('run_failed', 'failed');
     await req('run_failed', 0, 'othersim', 'm', 'ok');   // an earlier step answered; the last attempt nobody answered after
-    await req('run_failed', 1, 'gemsim', 'gemma-a', 'timeout');
-    await req(null, 0, 'gemsim', 'gemma-a', 'error');    // an old row with no run is read as it is: failed
+    await req('run_failed', 1, 'gemsim', 'gemma-a', 'timeout');     // failed
+    await req(null, 0, 'gemsim', 'gemma-a', 'error');    // an old row with no run: failed
+    // A deep dive: several calls on one route in one run, a failed one left as a warning, three read at once, capture rows.
+    await run('run_dive', 'succeeded');
+    await req('run_dive', 0, 'gemsim', 'gemma-a', 'timeout', 'choose');   // failed: call "choose" got an error
+    await req('run_dive', 1, 'othersim', 'm', 'error', 'choose');         // failed: nothing answered "choose"
+    await req('run_dive', 2, 'gemsim', 'gemma-a', 'ok', 'page-1');        // the next call answered, not this one
+    await req('run_dive', 3, 'gemsim', 'gemma-a', 'timeout', 'page-2');   // failed: read at once with page-3
+    await req('run_dive', 4, 'othersim', 'm', 'ok', 'page-3');
+    await req('run_dive', 5, 'gemsim', 'gemma-b', 'timeout', 'page-4');   // stepped in: the same call asked again
+    await req('run_dive', 6, 'gemsim', 'gemma-b', 'ok', 'page-4');
+    await req('run_dive', 7, 'gemsim', 'gemma-a', 'error', null);         // no prompt hash: cannot be tied to its call
+    await req('run_dive', 8, 'othersim', 'm', 'ok', null);
+    await req('run_dive', 100000, 'capture', null, 'ok', null, 'capture');
     const costs = await createOwnerConfig({ db: h.db, registry: h.registry, clock }).costs('24h');
     const gem = costs.by_provider.find((p) => p.provider === 'gemsim');
     assert.ok(gem, JSON.stringify(costs.by_provider));
-    assert.deepStrictEqual({ failures: gem.failures, stepped_in: gem.stepped_in, failed: gem.failed }, { failures: 4, stepped_in: 2, failed: 2 });
-    const a = gem.by_model.find((m) => m.model === 'gemma-a');
-    assert.deepStrictEqual({ failures: a.failures, stepped_in: a.stepped_in, failed: a.failed }, { failures: 3, stepped_in: 1, failed: 2 });
+    // `failures` is what the owner's page shows as "failed": only what the caller got as an error.
+    const pick = (x) => ({ failures: x.failures, failed: x.failed, stepped_in: x.stepped_in, attempts_failed: x.attempts_failed });
+    assert.deepStrictEqual(pick(gem), { failures: 5, failed: 5, stepped_in: 3, attempts_failed: 8 });
+    assert.deepStrictEqual(pick(gem.by_model.find((m) => m.model === 'gemma-a')), { failures: 5, failed: 5, stepped_in: 1, attempts_failed: 6 });
+    assert.deepStrictEqual(pick(gem.by_model.find((m) => m.model === 'gemma-b')), { failures: 0, failed: 0, stepped_in: 2, attempts_failed: 2 });
     const other = costs.by_provider.find((p) => p.provider === 'othersim');
-    assert.ok(!other || (other.failed === 0 && other.stepped_in === 0));
+    assert.deepStrictEqual(pick(other), { failures: 1, failed: 1, stepped_in: 0, attempts_failed: 1 });
 });
 
 t.test('shutdown', async () => { await h.stop(); await slow.close(); await fast.close(); });
