@@ -831,6 +831,105 @@ t.test('a settle Billing refuses at once leaves the rent with no charge', async 
     } finally { await h.stop(); await billing.close(); }
 });
 
+/** A running private rent on the Billing harness, its settle queue empty. */
+async function runningRent(billing) {
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    await h.db.prepare('DELETE FROM credit_settle_queue').run();
+    await setGpus(h, { cap: '50000000000', idle: 1 });
+    const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b', idle_minutes: 1 } });
+    assert.strictEqual(created.status, 201, created.text);
+    const ep = created.body.endpoint;
+    await h.ownEndpoints.tick();
+    now += 60_000;
+    await h.gpus.tick();
+    assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'running');
+    return { h, ep };
+}
+const rentCharge = async (h, id) => String((await h.db.prepare('SELECT charged_nano FROM own_endpoints WHERE id = ?').get(id)).charged_nano);
+const rentCost = async (h, id) => String((await h.db.prepare('SELECT spent_nano FROM gpu_instances WHERE own_endpoint_id = ?').get(id)).spent_nano);
+const settleSends = (billing) => billing.calls.filter((c) => /\/settle$/.test(c.path)).length;
+
+t.test('a queued settle Billing takes but answers with a charge that does not fit keeps AI\'s own figure, as a settle answered at once does', async () => {
+    const billing = await fakeBilling();
+    const { h, ep } = await runningRent(billing);
+    try {
+        billing.downSettles = 1;
+        now += 61_000;
+        await h.gpus.tick();
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).status, 'stopped');
+        assert.strictEqual(await rentCharge(h, ep.id), '0', 'no charge before Billing answers');
+        billing.answerCharge = '9300000000000000000';
+        now += 10 * 60_000;
+        const out = await h.credits.drainSettlements({ force: true });
+        assert.strictEqual(out.sent, 1, JSON.stringify(out));
+        assert.strictEqual(billing.settlements.size, 1, 'Billing settled it');
+        assert.strictEqual(await rentCharge(h, ep.id), await rentCost(h, ep.id), 'the rent keeps AI\'s own figure (no margin here), not no charge');
+        const sends = settleSends(billing);
+        now += 30_000;
+        const ticked = await h.ownEndpoints.tick();
+        assert.strictEqual(ticked.aligned, 0, 'nothing is left to line up');
+        assert.strictEqual(settleSends(billing), sends, 'and nothing is sent again');
+    } finally { await h.stop(); await billing.close(); }
+});
+
+t.test('recording Billing\'s answer to a queued settle fails once: the next tick gives the rent Billing\'s charge', async () => {
+    const billing = await fakeBilling();
+    const { h, ep } = await runningRent(billing);
+    const real = h.ownEndpoints.settledLater;
+    try {
+        billing.chargeCap = '1234';
+        billing.downSettles = 1;
+        now += 61_000;
+        await h.gpus.tick();
+        // The write of Billing's answer fails after the queue marked the settle sent (a dropped connection).
+        h.ownEndpoints.settledLater = async () => { throw new Error('Connection terminated unexpectedly'); };
+        now += 10 * 60_000;
+        const out = await h.credits.drainSettlements({ force: true });
+        h.ownEndpoints.settledLater = real;
+        assert.strictEqual(out.sent, 1, JSON.stringify(out));
+        assert.strictEqual([...billing.settlements.values()][0].charge_nano_usd, '1234', 'Billing collected 1234');
+        assert.strictEqual(await rentCharge(h, ep.id), '0', 'the answer did not reach the rent');
+        const sends = settleSends(billing);
+        now += 30_000;
+        assert.strictEqual((await h.ownEndpoints.tick()).aligned, 1);
+        assert.strictEqual(await rentCharge(h, ep.id), '1234', 'the rent records what Billing charged');
+        assert.strictEqual((await h.ownEndpoints.get(PERSON, ep.id)).charged_nano, '1234', 'and the person sees it');
+        assert.strictEqual((await h.ownEndpoints.tick()).aligned, 0, 'a second tick has nothing to do');
+        assert.strictEqual(settleSends(billing), sends, 'Billing is not asked again');
+    } finally { h.ownEndpoints.settledLater = real; await h.stop(); await billing.close(); }
+});
+
+t.test('a rent the previous release queued with AI\'s own figure: refused, the next tick leaves it at no charge; delivered, at Billing\'s', async () => {
+    for (const refused of [true, false]) {
+        const billing = await fakeBilling();
+        const { h, ep } = await runningRent(billing);
+        const real = h.ownEndpoints.settledLater;
+        try {
+            billing.chargeCap = '1234';
+            billing.downSettles = 1;
+            if (refused) billing.refusedSettles = 1;
+            now += 61_000;
+            await h.gpus.tick();
+            // What the previous release wrote for a queued settle: AI's own figure, before Billing answered.
+            const figure = await rentCost(h, ep.id);
+            await h.db.prepare('UPDATE own_endpoints SET charged_nano = ? WHERE id = ?').run(figure, ep.id);
+            // That release recorded no answer either (it ran the queue, or the write failed).
+            if (!refused) h.ownEndpoints.settledLater = async () => false;
+            now += 10 * 60_000;
+            const out = await h.credits.drainSettlements({ force: true });
+            h.ownEndpoints.settledLater = real;
+            assert.strictEqual(refused ? out.review : out.sent, 1, JSON.stringify(out));
+            assert.strictEqual(await rentCharge(h, ep.id), figure);
+            now += 30_000;
+            assert.strictEqual((await h.ownEndpoints.tick()).aligned, 1);
+            assert.strictEqual(await rentCharge(h, ep.id), refused ? '0' : '1234', refused ? 'Billing charged nothing' : 'Billing charged 1234');
+            assert.strictEqual(billing.settlements.size, refused ? 0 : 1);
+            assert.strictEqual((await h.ownEndpoints.tick()).aligned, 0, 'a second tick has nothing to do');
+        } finally { h.ownEndpoints.settledLater = real; await h.stop(); await billing.close(); }
+    }
+});
+
 t.test('a settle answer whose charge does not fit the row still marks the rent settled, and the settle is not sent again', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
