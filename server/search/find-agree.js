@@ -156,20 +156,27 @@ function namedBy(name, maker, given) {
     if (!own.length) return false;
     return !clashes(name, given) && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
 }
+// Where clashes took a price out (withoutPrices): a number after it is not the one written next after the words before the
+// price ("ソニック ブーツ ¥1,000（2色）" writes no 2 after ブーツ; the 2 is a count of colours).
+const GAP = '\ue000';
+/** namePieces of a text, with null where a price was taken out. */
+const gapped = (text) => String(text || '').split(GAP).flatMap((s, k) => (k ? [null, ...namePieces(s)] : namePieces(s)));
 /**
  * A text in order for clashes: its pieces (namePieces) between katakana words, and each katakana word as one, with its
- * outline (kanaOf) and the number written next after it ("ソニック ブーツ 3" is sonic, then ブーツ with 3).
+ * outline (kanaOf) and the number written next after it ("ソニック ブーツ 3" is sonic, then ブーツ with 3). Where a price was
+ * taken out stands a word that is no word of any name, and no number is written next across it.
  */
 function kanaWritten(text) {
     const t = String(text || '').normalize('NFKC').slice(0, 8000), out = [];
+    const add = (s) => { for (const piece of gapped(s)) out.push(piece === null ? { kana: null, next: null } : { piece }); };
     let at = 0;
     for (const m of t.matchAll(/[\u30a1-\u30fa\u30fc]+/gu)) {
-        for (const piece of namePieces(t.slice(at, m.index))) out.push({ piece });
+        add(t.slice(at, m.index));
         at = m.index + m[0].length;
-        const next = /^[^\p{L}\p{N}]*(\p{N}+)/u.exec(t.slice(at));
+        const next = /^[^\p{L}\p{N}\ue000]*(\p{N}+)/u.exec(t.slice(at));
         out.push({ kana: kanaOf(m[0])[0] || null, next: next ? next[1] : null });
     }
-    for (const piece of namePieces(t.slice(at))) out.push({ piece });
+    add(t.slice(at));
     return out;
 }
 /**
@@ -200,10 +207,11 @@ function phraseBack(all, i, els, j, cut) {
  * model's: "ソニック ブーツ 3 / マリオ ブーツ 2" is a Sonic Boots 3 and a Mario Boots 2, no Sonic Boots 2, while a text that
  * writes the name's own number after the same words as well is no clash ("Air Max 1 and Air Max 90"). The same number
  * elsewhere on the page is none either (the 2 of "ソニック ブーツ 3（全2色）", two colours, is no Sonic Boots 2), nor a price
- * after the same words, in either script: "ソニック ブーツ ¥2,000" and "Sonic Boots $2,000" write no 2 after Boots.
+ * after the same words, in either script: "ソニック ブーツ ¥2,000" and "Sonic Boots $2,000" write no 2 after Boots, nor does
+ * a count after that price ("ソニック ブーツ ¥1,000（2色）", two colours).
  */
 function clashes(name, given) {
-    const text = withoutPrices(given), all = namePieces(name), there = namePieces(text), els = kanaWritten(text);
+    const text = withoutPrices(given, GAP).slice(0, 8000), all = namePieces(name), there = gapped(text), els = kanaWritten(text);
     return all.some((w, i) => {
         if (!/^\d+$/.test(w) || i === 0) return false;
         const seen = [];   // [how many of the name's words before w are written in a row there, the number written next]

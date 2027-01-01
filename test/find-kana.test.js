@@ -133,6 +133,23 @@ const PAGES = {
     assert.equal(found('Air Max 90', 'Air 90'), true, 'a bare 90 still is the name\'s');
     ok('price-not-model: a price after the model word is no model number, so it cancels no clash and names nothing');
 
+    // count-after-price: where a price was taken out, the number after it is not the one written after the model word.
+    // ソニック ブーツ ¥1,000（2色） is a boot of two colours, no Sonic Boots 2, so beside ソニック ブーツ 3 the page is still
+    // about another boot whatever the count; a real 2 before the price still names it.
+    for (const [name, text, want] of [
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ¥1,000（1色）', false], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ¥1,000（2色）', false],
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ¥1,000（3色）', false], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ 2 ¥1,000（2色）', true],
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ ￥１，０００（２色）', false], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック Boots ¥1,000 2色', false],
+        ['Sonic Boots 2', 'Sonic Boots 3 / Sonic Boots $1,000 (2 colours)', false], ['Sonic Boots 2', 'Sonic Boots 2 $1,000 (3 colours)', true],
+        ['Air Max 90', 'Air Max 1 / Air Max €120 (90 sizes)', false], ['Air Max 90', 'Air Max 90 €120 (1 size)', true],
+        // A page that writes the mark itself leaves no gap: the 3 after it is still the number after ブーツ.
+        ['Sonic Boots 2', 'ソニック ブーツ \ue0003', false],
+    ]) {
+        assert.equal(found(name, text), want, `count-after-price: ${name} in ${text}`);
+        assert.equal(namedBy(name, '', text), want, `count-after-price: the link given, ${name} in ${text}`);
+    }
+    ok('count-after-price: a count after a price taken out is no model number, in either script');
+
     // ── A whole find over recorded pages and a recorded model ──
     let answer = null;
     const fetchImpl = async (url) => {

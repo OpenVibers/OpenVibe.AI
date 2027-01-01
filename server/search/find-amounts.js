@@ -19,7 +19,7 @@
  *                                  url: the page's own address, whose country can narrow "$" or "¥"
  *   localCurrency(url)             the currency of the country a page's address names (timberland.co.jp, …/en-us/…)
  *   plainNumber(v)                 a value a model gave for a number field: the number, or null when it says none
- *   withoutPrices(text)            the text with every amount a currency is written beside taken out (a model's number is none)
+ *   withoutPrices(text, gap?)      the text with every amount a currency is written beside taken out (a model's number is none)
  */
 const DOLLARS = ['USD', 'CAD', 'AUD', 'NZD', 'HKD', 'SGD', 'TWD', 'MXN'], KRONER = ['SEK', 'NOK', 'DKK'];
 /** What a currency is written as, and which ones it can mean. */
@@ -194,10 +194,12 @@ const PRICED = re(`(${MARK})\\)?:?\\s{0,2}\\(?[-\u2212+]?${MONEY_AMOUNT}|${MONEY
 /**
  * A text with every price taken out, for the numbers of a thing's name (find-agree.js): "ソニック ブーツ ¥2,000" writes no 2
  * after ブーツ. A lower-case currency code or a word that is something else as well ("try it", "won") is no mark, as for amountsIn.
+ * gap is what stands where a price was (a space unless asked); a gap the text itself already wrote is a space, so only a
+ * removed price leaves one.
  */
-const withoutPrices = (raw) => tidy(raw).replace(PRICED, (hit, before, after) => {
+const withoutPrices = (raw, gap = ' ') => tidy(raw).split(gap).join(' ').replace(PRICED, (hit, before, after) => {
     const mark = before || after;
-    return (CODE.test(mark) && mark !== mark.toUpperCase()) || SOFT.test(mark) ? hit : ' ';
+    return (CODE.test(mark) && mark !== mark.toUpperCase()) || SOFT.test(mark) ? hit : gap;
 });
 
 const only = (raw) => { const all = amountsIn(raw, { loose: true }); return all.length === 1 ? all[0] : null; };
