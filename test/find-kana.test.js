@@ -150,6 +150,34 @@ const PAGES = {
     }
     ok('count-after-price: a count after a price taken out is no model number, in either script');
 
+    // count-position: a count is no model number wherever the price is, before it, after it or with none, in either script.
+    // ソニック ブーツ（2色） ¥1,000 is a boot of two colours, no Sonic Boots 2; a real 2 before the count still names it.
+    for (const colours of [1, 2, 3]) {
+        for (const [where, text] of [
+            ['price before', `ソニック ブーツ 3 / ソニック ブーツ ¥1,000（${colours}色）`], ['price after', `ソニック ブーツ 3 / ソニック ブーツ（${colours}色） ¥1,000`],
+            ['no price', `ソニック ブーツ 3 / ソニック ブーツ（${colours}色）`], ['no bracket', `ソニック ブーツ 3 / ソニック ブーツ ${colours}色`],
+            ['full width', `ソニック ブーツ 3 / ソニック ブーツ（${String.fromCharCode(0xff10 + colours)}色）￥１，０００`],
+            ['Latin, price after', `Sonic Boots 3 / Sonic Boots (${colours} colours) $1,000`], ['Latin, no price', `Sonic Boots 3 / Sonic Boots (${colours} colours)`],
+            ['model word in Latin', `ソニック ブーツ 3 / ソニック Boots（${colours}色）`],
+        ]) {
+            assert.equal(found('Sonic Boots 2', text), false, `count-position (${where}): ${text}`);
+            assert.equal(namedBy('Sonic Boots 2', '', text), false, `count-position (${where}): the link given, ${text}`);
+        }
+    }
+    for (const [name, text, want] of [
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ2（3色）', true], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ2（3色） ¥1,000', true],
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ 2（2色）', true], ['Sonic Boots 2', 'Sonic Boots 3 / Sonic Boots 2 (3 colours) $1,000', true],
+        ['Air Max 90', 'Air Max 1 / Air Max (90 sizes)', false], ['Air Max 90', 'Air Max 1 / Air Max 90 (1 size)', true],
+        // Outside a bracket an English count word may be the model's own: the Air Max 90 colourways are the 90's.
+        ['Air Max 90', 'Air Max 1 / the Air Max 90 colourways', true],
+        // Nor does a count stand for the name's number where nothing clashes: air alone is one of three.
+        ['Air Max 90', 'Air (90 sizes)', false],
+    ]) {
+        assert.equal(found(name, text), want, `count-position: ${name} in ${text}`);
+        assert.equal(namedBy(name, '', text), want, `count-position: the link given, ${name} in ${text}`);
+    }
+    ok('count-position: a count is no model number before a price, after one or with none, in either script');
+
     // ── A whole find over recorded pages and a recorded model ──
     let answer = null;
     const fetchImpl = async (url) => {

@@ -148,17 +148,23 @@ function namePieces(text) {
  * by "Air Max 1"; "Moc Toe Mid" is not by a post that only says "timberland"; "6-inch Premium Waterproof Boots" is not by
  * one about the Sonic × Timberland 6-inch boot). A word of the name written in katakana is there as well (find-kana.js):
  * a Japanese post that writes "ウォータープルーフブーツ" says "Waterproof Boots". A price is none of its numbers: the 2 of
- * "¥2,000" is no Sonic Boots 2.
+ * "¥2,000" is no Sonic Boots 2, nor is a count: the 2 of "（2色）" is two colours.
  */
 function namedBy(name, maker, given) {
-    const theirs = new Set(namePieces(maker)), all = namePieces(name), has = new Set(namePieces(withoutPrices(given))), kana = kanaOf(given);
+    const theirs = new Set(namePieces(maker)), all = namePieces(name), has = new Set(namePieces(withoutAmounts(given))), kana = kanaOf(given);
     const own = [...new Set(all)].filter((w) => !theirs.has(w));
     if (!own.length) return false;
     return !clashes(name, given) && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
 }
-// Where clashes took a price out (withoutPrices): a number after it is not the one written next after the words before the
-// price ("ソニック ブーツ ¥1,000（2色）" writes no 2 after ブーツ; the 2 is a count of colours).
+// Where clashes took a price or a count out (withoutAmounts): a number after it is not the one written next after the words
+// before it ("ソニック ブーツ ¥1,000（2色）" writes no 2 after ブーツ; the 2 is a count of colours).
 const GAP = '\ue000';
+// A count is no model number either, wherever the price is, or with none: a number a counter follows ("2色", "3 サイズ",
+// "2足"), in any script, and one an opening bracket holds before a word that counts ("(2 colours)", "(90 sizes)"). Outside a
+// bracket an English count word is left alone, since it may be the model's own ("the Air Max 90 colourways").
+const COUNTED = /(?<!\p{N})\p{N}+\s?(?:色|カラー|サイズ|種類|種|足|点|個|枚|着)|(?<=[([]\s?)\p{N}+\s?(?:colou?r(?:way)?s?|sizes?|pairs?|pcs|pieces?|styles?|variants?)(?!\p{L})/giu;
+/** A text with its prices and counts taken out (withoutPrices, COUNTED); gap stands where one was (a space unless asked). */
+const withoutAmounts = (raw, gap = ' ') => withoutPrices(raw, gap).replace(COUNTED, gap);
 /** namePieces of a text, with null where a price was taken out. */
 const gapped = (text) => String(text || '').split(GAP).flatMap((s, k) => (k ? [null, ...namePieces(s)] : namePieces(s)));
 /**
@@ -208,10 +214,10 @@ function phraseBack(all, i, els, j, cut) {
  * writes the name's own number after the same words as well is no clash ("Air Max 1 and Air Max 90"). The same number
  * elsewhere on the page is none either (the 2 of "ソニック ブーツ 3（全2色）", two colours, is no Sonic Boots 2), nor a price
  * after the same words, in either script: "ソニック ブーツ ¥2,000" and "Sonic Boots $2,000" write no 2 after Boots, nor does
- * a count after that price ("ソニック ブーツ ¥1,000（2色）", two colours).
+ * a count, before a price, after one or with none ("ソニック ブーツ（2色） ¥1,000", "Sonic Boots (2 colours)": two colours).
  */
 function clashes(name, given) {
-    const text = withoutPrices(given, GAP).slice(0, 8000), all = namePieces(name), there = gapped(text), els = kanaWritten(text);
+    const text = withoutAmounts(given, GAP).slice(0, 8000), all = namePieces(name), there = gapped(text), els = kanaWritten(text);
     return all.some((w, i) => {
         if (!/^\d+$/.test(w) || i === 0) return false;
         const seen = [];   // [how many of the name's words before w are written in a row there, the number written next]
@@ -351,7 +357,7 @@ function aboutIt(name, rows, { fields, sources, cited = [] }) {
     const other = new Set([...new Set([...cited, ...(Array.isArray(rows) ? rows : []).flatMap((r) => (r && Array.isArray(r.cited) ? r.cited : []))])].filter((n) => clashes(name, textOf(n))));
     const named = want.length && [...new Set(cited)].some((n) => {
         if (other.has(n)) return false;
-        const page = textOf(n), have = piecesOf(withoutPrices(page)), kana = kanaOf(page.slice(0, 4000));
+        const page = textOf(n), have = piecesOf(withoutAmounts(page)), kana = kanaOf(page.slice(0, 4000));
         return want.filter((w) => have.has(w) || inKana(w, kana)).length * 2 >= want.length;
     });
     if (named) return true;

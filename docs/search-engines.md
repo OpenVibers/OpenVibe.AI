@@ -232,7 +232,8 @@ reads that set from `GET /v1/find/profiles` once, and lists the built-in profile
   is `Waterproof Boots`) when it has three consonants or more and the vowels katakana writes agree with its spelling
   (`スニーカー` is no `Sonic`) (`server/search/find-kana.js`, `test/find-kana.test.js`). A price is none of the name's
   numbers: `ソニック ブーツ ¥2,000` writes no `Sonic Boots 2`, so beside `ソニック ブーツ 3` the page is still about another boot;
-  nor is a count after the price (`ソニック ブーツ ¥1,000（2色）` is two colours), since the price leaves a break there.
+  nor is a count, before the price, after it or with none (`ソニック ブーツ ¥1,000（2色）`, `ソニック ブーツ（2色） ¥1,000` and
+  `Sonic Boots (2 colours)` are two colours): a number a counter such as `色` follows, or one in brackets before `colours` or `sizes`.
 - **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
   is stopped (`reason: "time"` on its step), and the answer is what was found by then, charged for what ran, with a gap
   that says so. api.openvibe.exchange waits 180 s for it and the MCP tool 170 s, so the answer always reaches the caller.
