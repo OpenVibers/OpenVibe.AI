@@ -20,7 +20,7 @@ const traits = require('../providers/traits');
 const { accountTraining } = require('../providers/account-training');
 const companyRules = require('../company-rules');
 const { allowsOffer } = require('../free-tier');
-const { offerStatus, pausedUntil, datedLimit } = require('../providers/failure');
+const { offerStatus, pausedUntil, accountLimit } = require('../providers/failure');
 const { offerAccessOf } = require('../providers/model-catalog');
 
 const FAMILY_BY_PREFIX = [
@@ -207,9 +207,10 @@ function createCatalog({ db, registry, pool, env = process.env, clock = { now: (
         // Measured failures are folded in below: over 5% of at least 10 requests in the last hour is degraded.
         const circuits = await db.prepare('SELECT * FROM provider_circuits').all().catch(() => []);
         const circuitBy = new Map((circuits || []).map((c) => [`${c.provider_key}/${c.model_key || ''}`, c]));
-        // A usage limit stops the key, as the router reads it (server/providers/index.js skipReason): while one offer's
-        // limit holds, before its date or in the pause after a probe that heard it again, the provider's offers are down.
-        const keyPaused = (c) => Boolean(pausedUntil(c, now)) || (c.state === 'open' && Number(c.retry_at) > now && datedLimit(c));
+        // A usage limit or an empty account stops the key, as the router reads it (server/providers/index.js skipReason):
+        // while one offer's pause holds, before its date or in the pause after a probe that heard it again, the
+        // provider's offers are down.
+        const keyPaused = (c) => Boolean(pausedUntil(c, now)) || (c.state === 'open' && Number(c.retry_at) > now && accountLimit(c));
         const pausedBy = new Map();
         for (const c of (circuits || []).filter(keyPaused)) if (!pausedBy.has(c.provider_key) || pausedUntil(c, now)) pausedBy.set(c.provider_key, c);
         const healthRows = await db.prepare('SELECT provider_key, state, opened_at, exhausted_at FROM provider_health').all().catch(() => []);

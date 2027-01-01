@@ -151,6 +151,25 @@ t.test('a dated usage limit on one model pauses every model of the provider, as 
     }
 });
 
+t.test('an empty account on one model (402, no date) pauses every model of the provider, as the router skips them', async () => {
+    // DeepSeek's code model heard "Insufficient Balance": the account cannot pay for any model, so the router skips
+    // deepseek-flash too (exhausted) and the recommendation must not call it working.
+    const h = await boot({ env: { AI_USER_MODULES: 'off', OV_R305_DS_KEY: 'r305-deepseek-key-0009' } });
+    try {
+        await h.registry.upsertProvider({ key: 'deepseek', status: 'active', auth_mode: 'bearer', secret_ref: 'env:OV_R305_DS_KEY', base_url: 'https://api.deepseek.com' }, { actor: 'test' });
+        await h.db.prepare(`INSERT INTO provider_circuits (provider_key, model_key, state, failure_class, consecutive_failures, opened_at, retry_at, backoff_ms, key_stamp, last_error)
+            VALUES ('deepseek', 'deepseek-chat', 'open', 'balance', 1, ?, ?, 900000, ?, 'Insufficient Balance')`).run(Date.now(), Date.now() + 900000, sha256('r305-deepseek-key-0009'));
+        const chatOffer = (await request(h.base, 'GET', '/api/v1/setup', { tok: owner })).body.steps.find((s) => s.id === 'chat').recommended;
+        assert.deepStrictEqual([chatOffer.model, chatOffer.failing, chatOffer.working], ['deepseek-flash', true, false], 'the empty account stops deepseek-flash too');
+        const r = await request(h.base, 'POST', '/api/v1/setup/recommended', { tok: owner });
+        assert.strictEqual(r.status, 200, r.text);
+        const by = (id) => r.body.applied.find((x) => x.step === id);
+        for (const id of ['chat', 'decide', 'code']) assert.deepStrictEqual([by(id).ok, by(id).reason], [false, 'provider_failing'], JSON.stringify(by(id)));
+    } finally {
+        await h.stop();
+    }
+});
+
 t.test('a circuit read that fails keeps every route: unknown health is not a working recommendation', async () => {
     // The owner's own chat route works; DeepSeek, the recommendation, has an open balance circuit. The read of the
     // circuits fails (a statement timeout): that is not "nothing is failing", so no route is moved.

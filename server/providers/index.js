@@ -31,7 +31,7 @@ const placement = require('openvibe-sdk/placement');
 const contracts = require('openvibe-contracts');
 const { AiError, providerSecret, sha256 } = require('../util');
 const { retryable, sleep, ProviderError, schemaInstruction, insufficientBalance } = require('./common');
-const { classifyFailure, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, whenOf, iso } = require('./failure');
+const { classifyFailure, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, accountLimit, whenOf, iso } = require('./failure');
 const { createOwnerNotifier } = require('./owner-notify');
 const { sourcesFor, ceilingOf, allowsProvider, allowsCommunity } = require('../free-tier');
 const { isRoutingExcludedModel } = require('./pool-providers');
@@ -897,9 +897,10 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
             last_error: prev.last_error || null, last_success_at: clock.now(), last_failure_at: prev.last_failure_at || null, notified_at: null,
         });
         if (!landed) { countAnswer(key, modelKey, false); slowOffers.answered(key, modelKey); return; }
-        // The key answered, so a usage limit it named on another of its models is over too (sent after that pause opened).
+        // The key answered, so a usage limit or an empty account it named on another of its models is over too (sent
+        // after that pause opened).
         for (const other of await listCircuits.all(key)) {
-            if ((other.model_key || '') === modelKey || other.state !== 'open' || !datedLimit(other)) continue;
+            if ((other.model_key || '') === modelKey || other.state !== 'open' || !accountLimit(other)) continue;
             if (sent != null && Number(other.opened_at) > sent) continue;
             await registry.audit('system', 'provider.circuit_closed', 'provider', key, { metadata: { after_failures: Number(other.consecutive_failures) || 0, model: other.model_key || '', by: modelKey } });
             await putCircuit.run({
@@ -2150,17 +2151,18 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         const h = await health(p.key, model, { ...options, probe: observed });
         const blocked = circuitBlock(h);
         if (blocked) return blocked;
-        // A usage limit stops the key, not one model: while any offer of this provider holds a dated pause, its other
-        // models are skipped too instead of each spending a call to hear the same answer.
+        // A usage limit or an empty account stops the key, not one model: while any offer of this provider holds such a
+        // pause, its other models are skipped too instead of each spending a call to hear the same answer.
         if (model !== undefined) {
             const all = await health(p.key, undefined, options);
             const circuits = all.circuits || [];
             if (circuits.some((v) => v.paused_until)) return 'provider_paused';
-            // The limit's date has passed but the key has not answered since: another model waits while it is still
-            // paused, and once the pause is over a single call at a time tries the key, whichever model it is for.
+            // Another model heard it and is still paused (a limit whose date has passed, or out of credit with no date):
+            // this one waits, and once the pause is over a single call at a time tries the key, whichever model it is for.
             const mine = String(model || '');
-            if (circuits.some((v) => (v.model_key || '') !== mine && v.state === 'open' && datedLimit(v))) return 'provider_paused';
-            if (circuits.some((v) => v.state === 'half_open' && datedLimit(v))) {
+            const held = circuits.find((v) => (v.model_key || '') !== mine && v.state === 'open' && accountLimit(v));
+            if (held) return datedLimit(held) ? 'provider_paused' : 'exhausted';
+            if (circuits.some((v) => v.state === 'half_open' && accountLimit(v))) {
                 const limit = limitProbeKey(p.key);
                 if (probesInFlight.has(limit)) return 'provider_paused';
                 if (probeHolder && !readOnly) { probesInFlight.add(limit); probeHolder.limit = limit; }
