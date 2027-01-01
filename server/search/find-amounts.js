@@ -188,9 +188,10 @@ function amountsIn(raw, { loose = false } = {}) {
 }
 
 // An amount with a currency written beside it: "¥2,000", "US$ 1,299.50", "3万9600円", "2,000 JPY"; the mark before it, or after
-// it when no other number follows (the ¥ of "Boots 2 ¥2,000" is the price's, not the 2's).
+// it when no other number follows (the ¥ of "Boots 2 ¥2,000" is the price's, not the 2's), nor a colon and an amount: a
+// currency a colon follows labels the amount after it (the JPY of "Boots 2 JPY: 12000" is the 12000's, not the 2's).
 const MONEY_AMOUNT = "\\d+(?:[.,'\u2019]\\d+)*(?:[万千億]\\d+(?:[.,'\u2019]\\d+)*)*[万千億]?";
-const PRICED = re(`(${MARK})\\)?:?\\s{0,2}\\(?[-\u2212+]?${MONEY_AMOUNT}|${MONEY_AMOUNT}\\s{0,2}\\(?(${MARK})\\)?(?!\\s*\\d)`, 'giu');
+const PRICED = re(`(${MARK})\\)?:?\\s{0,2}\\(?[-\u2212+]?${MONEY_AMOUNT}|${MONEY_AMOUNT}\\s{0,2}\\(?(${MARK})\\)?(?!\\s*\\d|\\)?:\\s{0,2}(?:${MARK}\\s{0,2})?\\(?[-\u2212+]?\\d)`, 'giu');
 /**
  * A text with every price taken out, for the numbers of a thing's name (find-agree.js): "ソニック ブーツ ¥2,000" writes no 2
  * after ブーツ. A lower-case currency code or a word that is something else as well ("try it", "won") is no mark, as for amountsIn.

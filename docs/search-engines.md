@@ -235,7 +235,8 @@ reads that set from `GET /v1/find/profiles` once, and lists the built-in profile
   nor is a count, before the price, after it or with none (`ソニック ブーツ ¥1,000（2色）`, `ソニック ブーツ（2色） ¥1,000` and
   `Sonic Boots (2 colours)` are two colours): a number a counter such as `色` follows, or one in brackets before `colours` or `sizes`. A counter word a colon and a
   value follow labels a field and counts nothing: `Sonic Boots 2 サイズ: 26cm` is a Sonic Boots 2 in size 26cm; a count a
-  bracket holds stays a count whatever follows it (`ソニック ブーツ（2色：赤・黒）` is two colours, no Sonic Boots 2).
+  bracket holds stays a count whatever follows it (`ソニック ブーツ（2色：赤・黒）` is two colours, no Sonic Boots 2). A currency a
+  colon and an amount follow labels that amount: `Sonic Boots 2 JPY: 12000` is a Sonic Boots 2 at ¥12,000.
 - **Time.** A find answers within 150 s (`FIND_TIME_MS`): then nothing more starts, the model step or search still running
   is stopped (`reason: "time"` on its step), and the answer is what was found by then, charged for what ran, with a gap
   that says so. api.openvibe.exchange waits 180 s for it and the MCP tool 170 s, so the answer always reaches the caller.

@@ -192,6 +192,20 @@ const PAGES = {
     }
     ok('model-before-size-label: a number before a field label with a colon and value is the model number, a count beside it is none');
 
+    // model-before-price-label: a currency a colon and an amount follow labels that amount, so the number before it is still the
+    // model's (Sonic Boots 2 JPY: 12000 is a Sonic Boots 2 at ¥12,000); with no model number the price is still none.
+    for (const [text, want] of [
+        ['Sonic Boots 3 / Sonic Boots 2 JPY: 12000', true], ['Sonic Boots 3 / Sonic Boots 2 JPY 12000', true],
+        ['Sonic Boots 3 / Sonic Boots 2 JPY：12000', true], ['Sonic Boots 3 / Sonic Boots 2 (JPY): 12000', true],
+        ['Sonic Boots 3 / Sonic Boots 2 ¥: 12,000', true], ['Sonic Boots 3 / Sonic Boots 2 USD: $120', true],
+        ['Sonic Boots 3 / Sonic Boots JPY: 2000', false], ['Sonic Boots 3 / Sonic Boots 2,000 JPY: tax included', false],
+        ['Sonic Boots 3 / Sonic Boots 2 ¥2,000', true], ['Sonic Boots 3 / Sonic Boots ¥2,000', false],
+    ]) {
+        assert.equal(found('Sonic Boots 2', text), want, `model-before-price-label: ${text}`);
+        assert.equal(namedBy('Sonic Boots 2', '', text), want, `model-before-price-label: the link given, ${text}`);
+    }
+    ok('model-before-price-label: a number before a currency a colon and an amount follow is the model number, not the price');
+
     // count-with-values: a count a bracket holds stays a count when a colon and its values follow, listed or not; the
     // model's own number before the bracket still names it (ソニック ブーツ 2（2色：赤・黒） is a Sonic Boots 2 in two colours).
     for (const [text, want] of [
