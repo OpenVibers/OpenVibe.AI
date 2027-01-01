@@ -38,7 +38,7 @@ const { AiError, sendError, providerSecret, sha256 } = require('../util');
 const { STEPS, stepById, offersOf, keyPageOf } = require('../setup/catalog');
 const { KINDS } = require('../decisions/config');
 const { perThousand } = require('../search/rate-cards');
-const { datedLimit } = require('../providers/failure');
+const { accountLimit } = require('../providers/failure');
 const { KEY_REFUSED, adapters: searchAdapters } = require('../search');
 const { providerKeyState, providerKeyReport } = require('../owner-inputs');
 const { kindOfRoute, kindRunsWhere, kindSpend, monthOf, COUNTED_STATUSES } = require('../setup/caps');
@@ -235,8 +235,8 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
      * The open circuits, read the way the router reads them (server/providers/index.js health): a provider whose
      * circuits were opened under another key than the one it has now has them reset, so none of them counts; once a
      * provider has per-model circuits, its provider-level roll-up (provider_health) is not a failure of a model
-     * without one of its own, except a dated usage limit, which pauses every model of the provider (failure.js
-     * datedLimit, as skipReason reads it). Only a provider with no per-model rows still answers to its legacy
+     * without one of its own, except a usage limit or an empty account, which pauses every model of the provider
+     * (failure.js accountLimit, as skipReason reads it). Only a provider with no per-model rows still answers to its legacy
      * provider_health row.
      * A read that fails answers null, never an empty set: a failed read is not "nothing is failing" (both tables are
      * made by the migrations at boot, so there is no older database without them).
@@ -270,9 +270,9 @@ function setupRouter({ config = {}, db, registry, pool = null, runs = null, auth
                     success.set(key, dates);
                 }
                 for (const row of rows) if (row.state === 'open') out.add(`${key}/${row.model_key || ''}`);
-                // A usage limit with a date stops the key, not one model: the router skips every model of the provider
-                // while one of its circuits holds such a limit (provider_paused), so the whole provider is failing.
-                if (rows.some((row) => datedLimit(row))) out.add(`${key}/`);
+                // A usage limit or an empty account stops the key, not one model: the router skips every model of the
+                // provider while one of its circuits holds such a pause, so the whole provider is failing.
+                if (rows.some((row) => accountLimit(row))) out.add(`${key}/`);
             }
             for (const row of await db.prepare("SELECT provider_key FROM provider_health WHERE state = 'open'").all()) {
                 if (!withRows.has(row.provider_key)) out.add(`${row.provider_key}/`);
