@@ -94,7 +94,10 @@ function agrees(c, want, have) {
     return have.some((v) => v === '' || v === 'u' || (v === 'o' && (c === 'T' || c === 'D')) || (v === 'i' && c === 'S'));
 }
 
-/** Where a Latin word is written whole in a text's katakana words (kanaOf): [{ word, end }], end when it ends that word. */
+/**
+ * Where a Latin word is written whole in a text's katakana words (kanaOf): [{ word, from, to, end }], from and to the cuts
+ * it starts and ends at in that word's outline, end when it ends that word.
+ */
 function spots(word, kana) {
     const { key, vowels } = spelled(word), out = [];
     if (key.length < 3) return out;
@@ -102,13 +105,19 @@ function spots(word, kana) {
         for (let i = k.key.indexOf(key); i >= 0; i = k.key.indexOf(key, i + 1)) {
             if (!k.cuts.has(i) || !k.cuts.has(i + key.length)) continue;
             if (![...key].every((c, j) => agrees(c, vowels[j][vowels[j].length - 1], k.vowels[i + j]))) continue;
-            out.push({ word: k, end: i + key.length === k.key.length });
+            out.push({ word: k, from: i, to: i + key.length, end: i + key.length === k.key.length });
         }
     }
     return out;
 }
 const inKana = (word, kana) => spots(word, kana).length > 0;
-/** The numbers written right after a Latin word where katakana writes it ("ブーツ 3" is boots, 3). */
-const numbersAfter = (word, kana) => spots(word, kana).filter((x) => x.end && x.word.next).map((x) => x.word.next);
+/**
+ * Where a Latin word is written in one katakana word (an entry of kanaOf) so that it ends at a cut of its outline: the cut
+ * it starts at, or -1. "boots" ends ウォータープルーフブーツ from cut 5; "waterproof" ends there before that, from 0.
+ */
+function startBefore(word, k, cut) {
+    const hit = k ? spots(word, [k]).find((x) => x.to === cut) : null;
+    return hit ? hit.from : -1;
+}
 
-module.exports = { kanaOf, outlineOf, inKana, numbersAfter };
+module.exports = { kanaOf, outlineOf, inKana, startBefore };

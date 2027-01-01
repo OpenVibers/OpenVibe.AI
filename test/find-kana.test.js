@@ -82,6 +82,20 @@ const PAGES = {
     assert.equal(found('Sonic Boots 2', 'ソニック ブーツ 3（全2色）¥12,100(税込)', { field: 'price', value: '¥12,100', cited: [1] }), false);
     ok('colour-count: a number elsewhere on the page is no model number; the one after the same model word decides');
 
+    // two-model-families: the name's number after the last model word of another family (マリオ ブーツ 2, Nike Max 90) is
+    // that family's, and cancels no clash; the places that write the most of the name's words before it decide.
+    for (const [name, text, want] of [
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / マリオ ブーツ 2', false], ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ 2', true],
+        ['Sonic Boots 2', 'ソニックブーツ3 / マリオブーツ2', false], ['Sonic Boots 2', 'Sonic ブーツ 3 / マリオ ブーツ 2', false],
+        ['Sonic Boots 2', 'マリオ ブーツ 3 / ソニック ブーツ 2', true],
+        ['Timberland 6-inch Premium Waterproof Boots 2', 'ティンバーランド プレミアム ウォータープルーフブーツ 3、マリオ ブーツ 2', false],
+        ['Air Max 90', 'Air Max 1 / Nike Max 90', false], ['Air Max 90', 'Nike Max 1 / Air Max 90', true],
+    ]) {
+        assert.equal(found(name, text), want, `two-model-families: ${name} in ${text}`);
+        assert.equal(namedBy(name, '', text), want, `two-model-families: the link given, ${name} in ${text}`);
+    }
+    ok('two-model-families: the name\'s number after another family\'s model word is that family\'s, no Sonic Boots 2');
+
     // Nor does such a page speak for the thing with a price it writes; a page with no number of a model still does.
     const price = { field: 'price', value: '¥12,100', cited: [1] };
     assert.equal(found('Sonic Boots 2', 'ソニック ブーツ 3 ¥12,100(税込)', price), false);

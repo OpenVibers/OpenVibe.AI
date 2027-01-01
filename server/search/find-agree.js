@@ -21,7 +21,7 @@ const { siteOf, words } = require('./fusion');
 
 const { numberOf, moneyOf, unitOf, supportAmount, tidy } = require('./find-amounts');
 const { dateOf, supportDate } = require('./find-dates');
-const { kanaOf, inKana, numbersAfter } = require('./find-kana');
+const { kanaOf, inKana, startBefore } = require('./find-kana');
 
 const flat = (s) => String(s == null ? '' : s).normalize('NFKC').toLowerCase();
 const bare = (s) => flat(s).normalize('NFD').replace(/\p{M}+/gu, '');
@@ -156,18 +156,68 @@ function namedBy(name, maker, given) {
     return !clashes(name, given) && own.filter((w) => has.has(w) || inKana(w, kana)).length * 2 >= own.length;
 }
 /**
- * Whether a text writes another number where the name has one: right after the word before it, in Latin letters or in
- * katakana, it writes a number and never the name's own ("Air Max 1" for "Air Max 90"; "ソニック ブーツ 3" for "Sonic Boots 2").
- * A text that writes the name's own number after that word as well is no clash ("Air Max 1 and Air Max 90"); the same
- * number elsewhere on the page is (the 2 of "ソニック ブーツ 3（全2色）", two colours, is no Sonic Boots 2).
+ * A text in order for clashes: its pieces (namePieces) between katakana words, and each katakana word as one, with its
+ * outline (kanaOf) and the number written next after it ("ソニック ブーツ 3" is sonic, then ブーツ with 3).
+ */
+function kanaWritten(text) {
+    const t = String(text || '').normalize('NFKC').slice(0, 8000), out = [];
+    let at = 0;
+    for (const m of t.matchAll(/[\u30a1-\u30fa\u30fc]+/gu)) {
+        for (const piece of namePieces(t.slice(at, m.index))) out.push({ piece });
+        at = m.index + m[0].length;
+        const next = /^[^\p{L}\p{N}]*(\p{N}+)/u.exec(t.slice(at));
+        out.push({ kana: kanaOf(m[0])[0] || null, next: next ? next[1] : null });
+    }
+    for (const piece of namePieces(t.slice(at))) out.push({ piece });
+    return out;
+}
+/**
+ * How many words of the name, from all[i - 1] back, a text in kanaWritten order writes in a row, when all[i - 1] is
+ * written in the katakana word els[j] from cut: the words before it in that word ("ウォータープルーフ" of
+ * "ウォータープルーフブーツ"), then in the pieces and katakana words before ("ソニック ブーツ" is two of "Sonic Boots 2").
+ */
+function phraseBack(all, i, els, j, cut) {
+    let n = 1;
+    for (let w = i - 2; w >= 0; w--, n++) {
+        if (cut <= 0) {
+            j -= 1;
+            const e = els[j];
+            if (!e) break;
+            if ('piece' in e) { if (e.piece !== all[w]) break; continue; }
+            cut = e.kana ? e.kana.key.length : -1;
+        }
+        cut = startBefore(all[w], els[j].kana, cut);
+        if (cut < 0) break;
+    }
+    return n;
+}
+/**
+ * Whether a text writes another number where the name has one: right after the words before it, in Latin letters or in
+ * katakana, it writes a number and not the name's own ("Air Max 1" for "Air Max 90"; "ソニック ブーツ 3" for "Sonic Boots 2").
+ * Only the places that write the most of the name's words before that number in a row decide, so a number is the same
+ * model's: "ソニック ブーツ 3 / マリオ ブーツ 2" is a Sonic Boots 3 and a Mario Boots 2, no Sonic Boots 2, while a text that
+ * writes the name's own number after the same words as well is no clash ("Air Max 1 and Air Max 90"). The same number
+ * elsewhere on the page is none either (the 2 of "ソニック ブーツ 3（全2色）", two colours, is no Sonic Boots 2).
  */
 function clashes(name, given) {
-    const all = namePieces(name), there = namePieces(given), kana = kanaOf(given);
-    const after = (w) => new Set([...there.flatMap((x, i) => (x === w && i + 1 < there.length ? [there[i + 1]] : [])), ...numbersAfter(w, kana)]);
+    const all = namePieces(name), there = namePieces(given), els = kanaWritten(given);
     return all.some((w, i) => {
         if (!/^\d+$/.test(w) || i === 0) return false;
-        const next = after(all[i - 1]);
-        return !next.has(w) && [...next].some((x) => /^\d+$/.test(x));
+        const seen = [];   // [how many of the name's words before w are written in a row there, the number written next]
+        there.forEach((x, j) => {
+            if (x !== all[i - 1] || !/^\d+$/.test(there[j + 1] || '')) return;
+            let n = 1;
+            while (n < i && there[j - n] === all[i - 1 - n]) n++;
+            seen.push([n, there[j + 1]]);
+        });
+        els.forEach((e, j) => {
+            if (!e.kana || !/^\d+$/.test(e.next || '')) return;
+            const from = startBefore(all[i - 1], e.kana, e.kana.key.length);
+            if (from >= 0) seen.push([phraseBack(all, i, els, j, from), e.next]);
+        });
+        if (!seen.length) return false;
+        const most = Math.max(...seen.map(([n]) => n));
+        return !seen.some(([n, x]) => n === most && x === w);
     });
 }
 
