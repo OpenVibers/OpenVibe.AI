@@ -3155,7 +3155,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 const m = c.model || (rec && rec.default_model) || null;
                 const behind = rec && !isLocalModel(rec) && routeSpeed.behind(route.key, c.provider, m);
                 (behind ? back : inTime).push(c);
-                if (behind && at < maxAttempts) pastBudget.add(c);
+                if (behind && at < maxAttempts && !singleAttempt) pastBudget.add(c);   // one attempt asked for is one
             }
             if (back.length && inTime.length) list = [...inTime, ...back];
             else pastBudget.clear();

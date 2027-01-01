@@ -25,10 +25,10 @@ async function routeTo(key) {
     assert.strictEqual(r.status, 201, r.text);
     return await h.registry.resolveRoute(key);
 }
-async function ask(route, latencyClass = 'interactive') {
+async function ask(route, latencyClass = 'interactive', more = {}) {
     const before = slow.calls;
     const t0 = Date.now();
-    const out = await h.pool.execute(route, 'generate', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 20 }, { routeKey: route.key, latencyClass });
+    const out = await h.pool.execute(route, 'generate', { messages: [{ role: 'user', content: 'hi' }], maxTokens: 20 }, { routeKey: route.key, latencyClass, ...more });
     return { ms: Date.now() - t0, provider: out.provider, slowCalls: slow.calls - before, out };
 }
 /** Four interactive attempts, two of them late (one answered late, one ran into the limit): half → it steps back. */
@@ -120,6 +120,45 @@ t.test('a late trial steps it back for another pause', async () => {
     const after = await ask(route);
     assert.strictEqual(after.provider, 'quick');
     assert.strictEqual(after.slowCalls, 0, 'late again: behind for another pause');
+});
+
+t.test('a pause shorter than a call: the trial still holds the place until it ends', async () => {
+    const route = await routeTo('test.held-trial');
+    await makeSlow(route);
+    const was = h.config.routing.stepBackPauseMs;
+    h.config.routing.stepBackPauseMs = 1000;
+    try {
+        mode = 'late';
+        clock.advance(PAUSE + 1000);
+        assert.strictEqual((await ask(route)).provider, 'slowfree', 'late again: behind for one second now');
+        clock.advance(1001);
+        mode = 'held';
+        let reached;
+        const atSlow = new Promise((ok) => { reached = ok; });
+        onSlowCall = () => reached();
+        const trial = ask(route);
+        await atSlow;
+        onSlowCall = null;
+        clock.advance(1000);   // the pause is over again while the trial, with its limit of two seconds, is still out
+        const during = await ask(route);
+        assert.deepStrictEqual([during.provider, during.slowCalls], ['quick', 0], 'no second caller beside the trial');
+        mode = 'quick';
+        letGo();
+        await trial;
+    } finally { h.config.routing.stepBackPauseMs = was; }
+});
+
+t.test('one attempt asked for is one: no second call to the one that stepped back', async () => {
+    const route = await routeTo('test.one-call');
+    await makeSlow(route);
+    mode = 'quick';
+    down = true;
+    try {
+        const before = slow.calls;
+        await assert.rejects(ask(route, 'interactive', { singleAttempt: true }));
+        assert.strictEqual(slow.calls, before, 'the slow one was not asked as well');
+        assert.strictEqual((await ask(route)).provider, 'slowfree', 'an ordinary call still reaches it after the others failed');
+    } finally { down = false; }
 });
 
 t.test('measured per route: the same model on another route keeps its place', async () => {

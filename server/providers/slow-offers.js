@@ -79,7 +79,8 @@ function createRouteSpeed({ clock = { now: () => Date.now() }, pauseMs = 0 } = {
         if (!pause() || !(Number(limitMs) > 0)) return;
         const key = keyOf(route, provider, model);
         const now = clock.now();
-        const row = rows.get(key) || { w: [], backUntil: 0, trialUntil: 0 };
+        const row = rows.get(key) || { w: [], backUntil: 0, trialUntil: 0, limit: 0 };
+        row.limit = Number(limitMs);
         const late = !Number.isFinite(Number(ms)) || Number(ms) >= LATE_SHARE * Number(limitMs);
         row.w = row.w.filter((x) => now - x.at < ROUTE_WINDOW_MS);
         row.w.push({ at: now, late });
@@ -102,7 +103,8 @@ function createRouteSpeed({ clock = { now: () => Date.now() }, pauseMs = 0 } = {
         if (now < row.backUntil || now < row.trialUntil) return true;
         // The pause is over and no trial is out: this call takes it in its own place. If the call never reaches it
         // (an earlier candidate answered), the trial lapses after one more pause and the next call takes it.
-        row.trialUntil = now + pause();
+        // A call that did reach it holds the trial until its answer or its limit (note): no second caller beside it.
+        row.trialUntil = now + Math.max(pause(), row.limit + 1000);
         return false;
     }
     return { note, behind, pause };
