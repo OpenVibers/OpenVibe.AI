@@ -39,6 +39,7 @@ const effortDefaults = require('./effort/defaults');
 const { receiptEffort } = require('./effort/receipt');
 const advisor = require('./advisor');
 const { removeOrphanFrames } = require('./video-analysis/store');
+const { namesVideo } = require('./video-analysis/source');
 const { buildReceipt, refusalReceipt } = require('./exchange/receipts');
 const privacy = require('./exchange/privacy');
 const exchangeConstraints = require('./exchange/constraints');
@@ -249,7 +250,7 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
      * is never mistaken for an allowed read.
      */
     async function mediaReadable(workflowKey, input, viewer) {
-        if (!MEDIA_VIEWER_WORKFLOWS.has(workflowKey) || !input || input.media_id == null) return true;
+        if (!MEDIA_VIEWER_WORKFLOWS.has(workflowKey) || !input || (input.media_id == null && !(workflowKey === 'video.analyze' && namesVideo(input)))) return true;
         if (typeof engine.authorizeCachedInput !== 'function') throw new AiError(503, 'media.unavailable', 'Media access cannot be checked on this service');
         try {
             await engine.authorizeCachedInput({ key: workflowKey }, input, { mediaViewer: viewer });
@@ -286,6 +287,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
             const vaInput = va ? parseJson(va.input, null) : null;
             const mediaId = vaInput && typeof vaInput === 'object' && vaInput.media_id != null ? vaInput.media_id : (va ? va.media_id : null);
             if (mediaId != null) return { input: { media_id: String(mediaId) }, known: true };
+            // A video named by attachment or Media URL: the analysis row still names it, so Media can be asked.
+            if (vaInput && typeof vaInput === 'object' && namesVideo(vaInput)) return { input: vaInput.attachment_id ? { attachment_id: String(vaInput.attachment_id) } : { url: String(vaInput.url) }, known: true };
         }
         return { input: kept ? input : null, known: kept || Object.prototype.hasOwnProperty.call(opts, 'media_id') };
     }

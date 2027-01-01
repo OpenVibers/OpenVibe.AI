@@ -894,7 +894,15 @@ function createEngine({ registry, pool, fetcher, quotas = null, config = {}, spa
      * its sharing after the run).
      */
     async function authorizeCachedInput(wf, input, ctx) {
-        if (!wf || !MEDIA_RECHECKED.has(wf.key) || !input || input.media_id == null) return;
+        if (!wf || !MEDIA_RECHECKED.has(wf.key) || !input) return;
+        // A video named by attachment or Media URL has no object to ask about: Media is asked whether it still serves it.
+        if (input.media_id == null && wf.key === 'video.analyze' && (input.attachment_id || input.url)) {
+            const source = videoAnalysis && videoAnalysis.source;
+            if (!source || typeof source.stillThere !== 'function') throw new AiError(503, 'media.unavailable', 'Media access cannot be checked on this service');
+            if (!await source.stillThere(input)) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that video any more');
+            return;
+        }
+        if (input.media_id == null) return;
         const mediaId = String(input.media_id);
         if (!/^med_[0-9A-HJKMNP-TV-Z]{26}$/.test(mediaId)) throw new AiError(404, 'media.not_readable', 'OpenVibe.Media does not have that object, or the requester may not read it');
         if (!mediaStore || typeof mediaStore.access !== 'function') throw new AiError(503, 'media.unavailable', 'OpenVibe.Media is not configured on this service');

@@ -122,6 +122,34 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
         return { file, size };
     }
 
+    /** Where Media serves a composer attachment's video. */
+    function attachmentUrl(attachmentId) {
+        const id = String(attachmentId);
+        if (!/^[A-Za-z0-9_-]{6,80}$/.test(id)) throw new AiError(422, 'input.invalid', 'attachment_id is not an attachment id');
+        return publicOrigin + '/a/' + encodeURIComponent(id) + '/video.mp4';
+    }
+
+    /**
+     * Does Media still serve the attachment or the Media URL this input named? Asked now, with a HEAD on the same
+     * address the run read: a person may delete the attachment after the analysis. Media's 401, 403, 404 or 410 is a
+     * "no" (false); a Media that does not answer, or answers anything else, is an error, never a "yes".
+     */
+    async function stillThere(input, { timeoutMs = cfg.checkTimeoutMs || 10000 } = {}) {
+        let url;
+        if (input && input.attachment_id) {
+            try { url = attachmentUrl(input.attachment_id); } catch { return false; }
+        } else if (input && input.url) {
+            url = String(input.url);
+            if (!isMediaUrl(url)) return false;
+        } else throw new AiError(500, 'media.unavailable', 'this input names no attachment and no Media URL');
+        let res;
+        try { res = await fetchImpl(url, { method: 'HEAD', signal: AbortSignal.timeout(timeoutMs) }); }
+        catch (err) { throw new AiError(503, 'media.unavailable', 'OpenVibe.Media did not answer: ' + (err && err.name === 'TimeoutError' ? 'timeout' : (err && err.message) || 'error')); }
+        if ([401, 403, 404, 410].includes(res.status)) return false;
+        if (res.ok) return true;
+        throw new AiError(503, 'media.unavailable', 'OpenVibe.Media answered ' + res.status);
+    }
+
     /**
      * The video for this input: a local file, and what it came from.
      * Throws 422 for an input that is not a video AI may read; nothing is fetched from elsewhere.
@@ -144,9 +172,7 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
             return { file: got.file, size: got.size, mediaId: String(input.media_id), from: 'media_object' };
         }
         if (input.attachment_id) {
-            const id = String(input.attachment_id);
-            if (!/^[A-Za-z0-9_-]{6,80}$/.test(id)) throw new AiError(422, 'input.invalid', 'attachment_id is not an attachment id');
-            const url = publicOrigin + '/a/' + encodeURIComponent(id) + '/video.mp4';
+            const url = attachmentUrl(input.attachment_id);
             const got = await download(url, { dir, signal, maxBytes });
             return { file: got.file, size: got.size, mediaId: null, from: 'attachment' };
         }
@@ -166,7 +192,12 @@ function createSource({ config = {}, mediaStore = null, fetchImpl = globalThis.f
         return dir;
     }
 
-    return { resolve, isMediaUrl, workDir, publicOrigin, roomFor, download };
+    return { resolve, isMediaUrl, workDir, publicOrigin, roomFor, download, stillThere };
 }
 
-module.exports = { createSource, originOf, MEDIA_ID };
+/** Does this input name a video in Media: an object, an attachment or a Media URL? */
+function namesVideo(input) {
+    return Boolean(input && typeof input === 'object' && (input.media_id != null || input.attachment_id || input.url));
+}
+
+module.exports = { createSource, originOf, namesVideo, MEDIA_ID };

@@ -16,7 +16,8 @@
 //   - Media is asked as the token's verified person, never the body's on_behalf_of: on the download, the frame
 //     uploads, the frames route, an idempotent retry and a run made before the viewer was stored
 //   - a video deleted or made private later: the analysis, its list, its state, its frames (in Media or on this
-//     host) and its run hold back the report, the transcript and the frames; Media that cannot answer is an error
+//     host) and its run hold back the report, the transcript and the frames; Media that cannot answer is an error.
+//     A video named by attachment or Media URL too: Media is asked with a HEAD on the address the run read
 //   - the price: per minute of video and per depth
 //   - the cost: every speech-to-text window and every try of a frame asked again is in the run's cost
 //   - a real run on the real ffprobe and ffmpeg (skipped without them)
@@ -697,6 +698,99 @@ t.test('a video its person deletes or makes private later: the stored analysis, 
         assert.strictEqual(r.list.status, 503);
         assert.strictEqual(r.frame.status, 503);
         assert.strictEqual(r.run.status, 503);
+    } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('a video named by attachment or Media URL that its person deletes later: Media is asked again, and the report is held back', async () => {
+    const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const ATTACHMENT = 'att_video_0001';
+    // OpenVibe.Media serving one attachment and one Media URL; `video` is what it says about both now.
+    let video = 'there'; const asked = [];
+    const server = nodeHttp.createServer((req, res) => {
+        asked.push(req.method + ' ' + req.url);
+        if (video === 'down') { res.writeHead(502); res.end(); return; }
+        if (video === 'there' && (req.url === '/a/' + ATTACHMENT + '/video.mp4' || req.url === '/video.mp4')) { res.writeHead(200, { 'Content-Type': 'video/mp4' }); res.end(FIXTURE); return; }
+        res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{}');
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const media = { url: 'http://127.0.0.1:' + server.address().port, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }) };
+    const seam = await modelSeam();
+    const h = await service({ tools: fakeTools({ duration: 30, cuts: [5] }), media, seam });
+    const asPerson = token('live', ALL, { extra: { on_behalf_of: PERSON } });
+    const obo = { type: 'user', id: PERSON };
+    const read = async (id) => ({
+        whole: await request(h.base, 'GET', '/api/v1/video-analyses/' + id, { tok }),
+        state: await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/state', { tok }),
+        list: await request(h.base, 'GET', '/api/v1/video-analyses', { tok: asPerson }),
+        frame: await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok }),
+        run: await request(h.base, 'GET', '/api/v1/runs/' + id, { tok: asPerson }),
+    });
+    const exported = async () => {
+        const part = await require('../server/account-data').create({ db: h.db, runs: h.runs, log: { info() {}, warn() {}, error() {} } }).exportPart(PERSON);
+        return Object.fromEntries(part.files.map((f) => [f.name, f.content]));
+    };
+    try {
+        const bodies = [
+            { attachment_id: ATTACHMENT, depth: 'quick', on_behalf_of: obo, idempotency_key: 'va-attach-0001' },
+            { url: media.url + '/video.mp4', depth: 'quick', on_behalf_of: obo, idempotency_key: 'va-url-0001' },
+        ];
+        const ids = [];
+        for (const body of bodies) {
+            const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body });
+            assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+            ids.push(created.body.video_analysis.id);
+            assert.strictEqual((await waitFor(h.base, ids[ids.length - 1])).status, 'succeeded');
+        }
+        for (const id of ids) {
+            const r = await read(id);
+            assert.ok(r.whole.body.video_analysis.report && r.whole.body.video_analysis.report.summary, 'the report is there: ' + r.whole.text.slice(0, 300));
+            assert.strictEqual(r.whole.body.video_analysis.withheld, false);
+            assert.strictEqual(r.frame.status, 200, r.frame.text.slice(0, 200));
+            assert.ok(r.run.body.run.output && r.run.body.run.output.summary, 'the run has its output');
+        }
+
+        // The person deletes the video in Media: nothing it showed or said is served any more, anywhere.
+        video = 'gone'; asked.length = 0;
+        for (const id of ids) {
+            const r = await read(id);
+            const whole = r.whole.body.video_analysis;
+            assert.strictEqual(r.whole.status, 200, r.whole.text.slice(0, 200));
+            assert.strictEqual(whole.status, 'succeeded');
+            assert.strictEqual(whole.withheld, true, 'Media is asked again for ' + JSON.stringify(whole.input));
+            assert.strictEqual(whole.report, null, 'no report, no transcript, no summary');
+            assert.deepStrictEqual(whole.frames, []);
+            assert.ok(whole.steps.length > 0, 'the steps are still shown');
+            assert.strictEqual(r.state.body.video_analysis.withheld, true);
+            assert.deepStrictEqual(r.state.body.video_analysis.frames, []);
+            const listed = r.list.body.video_analyses.find((x) => x.id === id);
+            assert.strictEqual(listed.report, null, 'the list holds it back too');
+            assert.strictEqual(r.frame.status, 404, r.frame.text.slice(0, 200));
+            assert.strictEqual(r.frame.body.code, 'media.not_readable');
+            assert.strictEqual(r.run.status, 200, r.run.text.slice(0, 200));
+            assert.strictEqual(r.run.body.run.output, null, 'the run holds back its output');
+        }
+        assert.ok(asked.includes('HEAD /a/' + ATTACHMENT + '/video.mp4') && asked.includes('HEAD /video.mp4'), 'Media is asked with a HEAD on the address the run read: ' + asked.join(', '));
+        // The same request again, with its idempotency key: Media's "no" is the answer, never the old analysis.
+        const again = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body: bodies[0] });
+        assert.strictEqual(again.status, 404, again.text.slice(0, 300));
+        assert.strictEqual(again.body.code, 'media.not_readable');
+        // The person's account export leaves the report and the run's output out too.
+        const files = await exported();
+        for (const id of ids) {
+            assert.strictEqual(files['video-analyses.json'].find((x) => x.id === id).report, null, 'the export holds back the report');
+            assert.strictEqual(files['runs.json'].find((x) => x.id === id).output, null, 'the export holds back the run\'s output');
+        }
+
+        // Media cannot answer: an error, never the stored analysis.
+        video = 'down';
+        const r = await read(ids[0]);
+        assert.strictEqual(r.whole.status, 503, r.whole.text.slice(0, 200));
+        assert.ok(!r.whole.text.includes('README'), 'nothing of the analysis is in the error');
+        assert.strictEqual(r.state.status, 503);
+        assert.strictEqual(r.list.status, 503);
+        assert.strictEqual(r.frame.status, 503);
+        assert.strictEqual(r.run.status, 503);
+        await assert.rejects(exported(), 'a failed check is never an export with the report in it');
     } finally { await h.stop(); await media.close(); await seam.close(); }
 });
 
