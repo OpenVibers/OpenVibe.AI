@@ -207,13 +207,25 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         // what the answer cost here and now, before the end (the tick then finds it settled and reads that charge from the
         // key's usage). A settle that fails too saves the cost on the ref once more, so the tick still settles that cost;
         // and the end settles at it again either way. A settle moves the usage row once, so it is never charged twice.
+        // The save and that settle run with the run's row locked, as closeCutOff() and the end lock it: a tick cannot take
+        // the hold up between the settle reading it held and settling it (it would settle at 0 first, and this settle then
+        // move nothing); it skips the row, and next round finds the hold settled. Each write is a savepoint, so one that
+        // fails undoes only itself and the lock stays. A run the tick closed first has nothing left to save or settle.
         if (hold) {
-            const save = () => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }), runId)
+            const save = () => db.tx(() => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }), runId))
                 .then(() => true, (e) => { log.warn(`[monitors] cost ${m.id}: ${e.message}`); return false; });
-            if (!(await save())) {
-                try { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); }
-                catch (e) { log.warn(`[monitors] settle ${m.id} after its cost save failed: ${e && e.message}`); await save(); }
-            }
+            const settleNow = () => db.tx(async () => { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); })
+                .then(() => true, (e) => { log.warn(`[monitors] settle ${m.id} after its cost save failed: ${e && e.message}`); return false; });
+            await db.tx(async () => {
+                const mine = await db.prepare('SELECT status FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
+                if (!mine || mine.status !== 'running') return;
+                if (!(await save()) && !(await settleNow())) await save();
+            }).catch(async (e) => {
+                // The row could not be locked (or the commit failed, undoing what was done under the lock): the cost is then
+                // settled without the lock, as the best left, so the tick past the timeout does not give it all back.
+                log.warn(`[monitors] cost ${m.id} under its row lock: ${e && e.message}`);
+                if (!(await save()) && !(await settleNow())) await save();
+            });
         }
         // The end of the run is one transaction with its row locked, and closeCutOff() takes the row the same way: either the
         // tick closed it first (its hold settled at the cost on its ref, 0 before an answer) and nothing here is kept, or this run ends it, and only

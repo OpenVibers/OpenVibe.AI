@@ -8,7 +8,7 @@
 // page of held runs and refuses while any hold is left; an end the database retries (after its settle, after a feed's
 // events) charges once, gives the rest of the hold back and sends once; one whose retries run out ends as an error
 // charged what its answer cost, once, holding nothing and sending nothing; and a tick from another process that comes in
-// after a run's cost save failed still charges what its answer cost, once.
+// after a run's cost save failed, or inside the settle that follows it, still charges what its answer cost, once.
 const assert = require('node:assert/strict');
 const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
@@ -246,25 +246,45 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // the key was charged; a settle that fails too saves the cost on the ref again, and the tick settles that. With the
         // save working the tick settles the $0.02 on the ref; a tick before the answer gives the hold back ($0). Either way
         // once, nothing held, and the closed run sends nothing.
-        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false } = {}) => {
+        // tick-during-fallback-resume: the save fails and the tick comes in inside the settle that follows, after it read
+        // the hold still reserved and before it settles it. That settle holds the run's row locked, so the tick (skipping
+        // the row in PostgreSQL, waiting for it in PGlite) never settles the hold at $0 under it: $0.02, once.
+        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false } = {}) => {
             const keyR = await keyFor(owner);
             const tickProc = boot();
-            let saveFails = failSave ? 1 : 0, armed = false, ticked = 0;
+            let saveFails = failSave ? 1 : 0, armed = false, ticked = 0, closing = null, resumed = false;
             const cost = /^UPDATE search_monitor_runs SET hold = \? WHERE id = \? AND status = 'running'$/;
-            const raceDb = { tx: async (fn, o) => { if (armed) { armed = false; ticked++; await tickProc.tick(); } return db.tx(fn, o); }, prepare: (sql) => {
+            // The tick after the save comes in before the next transaction the run starts outside one (its end).
+            const raceDb = { tx: async (fn, o) => {
+                if (closing && !db.inTransaction()) { const c = closing; closing = null; await c; }
+                if (armed && !db.inTransaction()) { armed = false; ticked++; await tickProc.tick(); }
+                return db.tx(fn, o);
+            }, prepare: (sql) => {
                 const st = db.prepare(sql);
                 if (!cost.test(sql)) return st;
                 return { ...st, run: async (...a) => {
-                    if (!beforeAnswer) armed = true;
+                    if (!beforeAnswer && !duringResume) armed = true;
                     if (saveFails > 0) { saveFails--; throw new Error('connection reset'); }
                     return st.run(...a);
                 } };
             } };
             const slow = { search: async () => { at += STALE_MS + 1; if (beforeAnswer) { ticked++; await tickProc.tick(); } return answer(0.02); } };
-            const proc = createMonitors({ db: raceDb, search: slow, keys: k, webhooks, now: clock, log: quiet, CHARGE });
+            // Inside the run's first resume, once it has read the hold reserved: the tick, run to its end (from outside a
+            // transaction the run holds it waits for it, so it finishes before the run's end starts), then the handle.
+            const kr = duringResume ? { ...k, resume: async (ref) => {
+                const h = await k.resume(ref);
+                if (h && !resumed) {
+                    resumed = true;
+                    ticked++;
+                    if (db.inTransaction()) closing = db.detached(() => tickProc.tick()); else await tickProc.tick();
+                }
+                return h;
+            } } : k;
+            const proc = createMonitors({ db: raceDb, search: slow, keys: kr, webhooks, now: clock, log: quiet, CHARGE });
             const monR = await proc.create(owner, { ...body, name }, { keyId: keyR.id });
             const before = sent.length;
             const run = await proc.runNow(owner, monR.id).catch((e) => ({ threw: e.message }));
+            await closing;
             assert.equal(run.threw, undefined, run.threw);
             assert.equal(ticked, 1, `${name}: the other process's tick ran`);
             await boot().tick();
@@ -276,13 +296,19 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             ['Unsaved-cost unsettled race lanterns', { failSave: true, k: { ...keys, resume: async (ref) => { const h = await keys.resume(ref); return h && { ...h, settle: async () => { throw new Error('connection reset'); } }; } } }, 0.02],
             ['Saved-cost race lanterns', {}, 0.02],
             ['Unanswered race lanterns', { beforeAnswer: true }, 0],
+            ['Resume race lanterns', { failSave: true, duringResume: true }, 0.02],
         ]) {
             const r = await costRace(name, opts);
             assert.ok(near(r.money.spent, spent) && near(r.money.reserved, 0), `${name}: $${spent} once, nothing held: ${JSON.stringify(r.money)}`);
+            // PostgreSQL's tick skips a row the run holds locked, so there the run's own end may take it (ok, one event).
+            if (opts.duringResume && db.store !== 'pglite' && r.row[0] === 'ok') {
+                assert.deepEqual([r.row, r.events], [['ok', null, spent, null], 1], `${name}: ended by the run: ${JSON.stringify(r)}`);
+                continue;
+            }
             assert.deepEqual(r.row, ['error', 'the service restarted while this run was going; the next run searches again', spent, null], `${name}: closed by the tick: ${JSON.stringify(r.row)}`);
             assert.equal(r.events, 0, `${name}: the closed run sends nothing`);
         }
-        ok('a tick after a run\'s cost save failed still charges what its answer cost, once');
+        ok('a tick after a run\'s cost save failed, or inside the settle that follows, still charges what its answer cost, once');
 
         // retry-after-settle: a run answers ($0.02 of a $0.05 hold); its end settles, then the database fails it with a
         // serialization failure (40001) once, at the insert that marks what it found seen. The whole end rolls back (the
