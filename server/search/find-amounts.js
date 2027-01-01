@@ -187,23 +187,37 @@ function amountsIn(raw, { loose = false } = {}) {
     return out;
 }
 
-// An amount with a currency written beside it: "¥2,000", "US$ 1,299.50", "3万9600円", "2,000 JPY"; the mark before it, or after
-// it when no other number follows (the ¥ of "Boots 2 ¥2,000" is the price's, not the 2's), nor a colon and an amount: a
-// currency a colon follows labels the amount after it (the JPY of "Boots 2 JPY: 12000" is the 12000's, not the 2's), a space
-// before the colon or not ("JPY : 12000", "(JPY) : 12000"), nor another currency and an amount: a code before a sign is one
-// price with it (the USD of "Boots 2 USD $120" and the JPY of "Boots 2 JPY ¥12,000" are the 120's and the 12,000's).
+// An amount with a currency written beside it: "¥2,000", "US$ 1,299.50", "3万9600円", "2,000 JPY". Every span a currency
+// opens is taken first, whole, with one grammar: a bracket round the currency or not, a colon and up to two spaces or not,
+// a bracket, a sign and a symbol before the amount or not, and a bracket after it ("JPY: 12000", "(JPY) : 12000",
+// "(USD) 120", "USD (120)", "USD +120", "USD$120", "USD (US$120)", "USD -$120", "JPY ¥12,000"). Only then is a currency
+// after an amount taken with it, when no other number follows ("2,000 JPY: tax included"). So a currency before an amount
+// is never the last word of the number before it: the 2 of "Boots 2 (USD) 120" and of "Boots 2 ¥2,000" is the model's.
 const MONEY_AMOUNT = "\\d+(?:[.,'\u2019]\\d+)*(?:[万千億]\\d+(?:[.,'\u2019]\\d+)*)*[万千億]?";
-const PRICED = re(`(${MARK})\\)?(?:\\s{0,2}:)?\\s{0,2}\\(?[-\u2212+]?${MONEY_AMOUNT}|${MONEY_AMOUNT}\\s{0,2}\\(?(${MARK})\\)?(?!\\s*\\d|\\)?\\s{0,2}:\\s{0,2}(?:${MARK}\\s{0,2})?\\(?[-\u2212+]?\\d|\\)?\\s{0,2}(?::\\s{0,2})?\\(?[-\u2212+]?${MARK}\\)?\\s{0,2}\\(?[-\u2212+]?\\d)`, 'giu');
+const SYMBOL = '(?:(?:us ?|hk|nz|nt|ca|au|mx|[acsr])?\\$|[€£¥円元₩원₹฿₱₫₺₪])';   // the "$" of "USD$120", which MARK reads after no letter
+const SIGNED = `\\(?[-\u2212+]?(?:${SYMBOL}\\s{0,2}\\(?[-\u2212+]?)?${MONEY_AMOUNT}\\)?`;
+const PRICE_AFTER_MARK = re(`\\(?(${MARK})\\)?(?:\\s{0,2}:)?\\s{0,2}${SIGNED}`, 'giu');
+const MARK_AFTER_PRICE = re(`${MONEY_AMOUNT}\\s{0,2}\\(?(${MARK})\\)?(?!\\s*\\d)`, 'giu');
+/** A mark withoutPrices reads: no lower-case code ("try it") and no word that is something else as well ("won"), as for amountsIn. */
+const isPriceMark = (mark) => !((CODE.test(mark) && mark !== mark.toUpperCase()) || SOFT.test(mark));
+/** text with every match of pattern whose mark is a price's replaced by gap; a match whose mark is none is passed over by one character. */
+function replacePrices(text, pattern, gap) {
+    let out = '', from = 0, m;
+    pattern.lastIndex = 0;
+    while ((m = pattern.exec(text))) {
+        if (!isPriceMark(m[1])) { pattern.lastIndex = m.index + 1; continue; }
+        out += text.slice(from, m.index) + gap;
+        from = pattern.lastIndex;
+    }
+    return out + text.slice(from);
+}
 /**
  * A text with every price taken out, for the numbers of a thing's name (find-agree.js): "ソニック ブーツ ¥2,000" writes no 2
  * after ブーツ. A lower-case currency code or a word that is something else as well ("try it", "won") is no mark, as for amountsIn.
  * gap is what stands where a price was (a space unless asked); a gap the text itself already wrote is a space, so only a
  * removed price leaves one.
  */
-const withoutPrices = (raw, gap = ' ') => tidy(raw).split(gap).join(' ').replace(PRICED, (hit, before, after) => {
-    const mark = before || after;
-    return (CODE.test(mark) && mark !== mark.toUpperCase()) || SOFT.test(mark) ? hit : gap;
-});
+const withoutPrices = (raw, gap = ' ') => replacePrices(replacePrices(tidy(raw).split(gap).join(' '), PRICE_AFTER_MARK, gap), MARK_AFTER_PRICE, gap);
 
 const only = (raw) => { const all = amountsIn(raw, { loose: true }); return all.length === 1 ? all[0] : null; };
 /** One amount out of a value: "150 pairs" → 150, "1.5k" → 1500. Null when it holds none, or more than one. */

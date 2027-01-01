@@ -227,6 +227,22 @@ const PAGES = {
     }
     ok('code-and-symbol: a number before a currency code a signed amount follows is the model number, not the price');
 
+    // price-span-precedence: a currency before an amount is taken with that amount, whole, before any currency is read as the
+    // end of the number before it, with one grammar for a bracket, a colon, a sign and a symbol; so the 2 of "Sonic Boots 2
+    // (USD) 120" is the model's, never the "2 (USD" of a price. With no model number the price is still none.
+    const { withoutPrices } = require('../server/search/find-amounts');
+    for (const tail of ['(USD) 120', 'USD (120)', 'USD +120', 'USD$120', 'USD 120', '(USD) $120', '(USD): 120', 'USD (+$120)', 'JPY (¥12,000)']) {
+        for (const [text, want] of [[`Sonic Boots 3 / Sonic Boots 2 ${tail}`, true], [`Sonic Boots 3 / Sonic Boots ${tail}`, false]]) {
+            assert.equal(found('Sonic Boots 2', text), want, `price-span-precedence: ${text}`);
+            assert.equal(namedBy('Sonic Boots 2', '', text), want, `price-span-precedence: the link given, ${text}`);
+        }
+        assert.equal(withoutPrices(`Boots 2 ${tail}`, '|'), 'Boots 2 |', `price-span-precedence: the whole price and only it, ${tail}`);
+    }
+    // A mark that is no currency ("try", "usd" in lower case) is passed over, and the price after it is still taken.
+    assert.equal(withoutPrices('Boots 2 try $120', '|'), 'Boots 2 try |');
+    assert.equal(withoutPrices('Boots 2 usd 120', '|'), 'Boots 2 usd 120');
+    ok('price-span-precedence: a currency before an amount is that amount\'s, whole, never the end of the model number before it');
+
     // count-with-values: a count a bracket holds stays a count when a colon and its values follow, listed or not; the
     // model's own number before the bracket still names it (ソニック ブーツ 2（2色：赤・黒） is a Sonic Boots 2 in two colours).
     for (const [text, want] of [
