@@ -174,7 +174,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         const started = now();
         await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) VALUES (?, ?, ?, 'running')").run(runId, m.id, iso(started));
         const body = { ...(typeof m.search === 'string' ? JSON.parse(m.search) : m.search), cache: false };
-        let hold = null, cost = 0, out = null, failed = null;
+        let hold = null, cost = 0, out = null, failed = null, answeredAt = null;
         try {
             if (m.key_id && keys) {
                 const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(m.key_id);
@@ -195,11 +195,29 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 }
             } else body.free_only = true;
             out = await search.search('web', body, { subject: m.owner_subject, ...(hold ? { budget: hold.amount } : {}) });
+            answeredAt = now();
             cost = await settledCharge(out, CHARGE);
         } catch (err) {
             failed = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
-            if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
+            if (err && err[CHARGE] != null) { answeredAt = now(); cost = await settledCharge(err, CHARGE); }
         }
+        // A tick that closed this run while both writes after its answer failed (the cost saved on the ref, and the
+        // settle) found a ref without a cost and gave the hold back at no charge, as a cut-off (its usage row says so).
+        // When the answer came before that close (the close's time after the answer's, both this host's clock), it was
+        // paid work for a run still going: it is charged now on that usage row, by its id, once, and the closed run says
+        // what it cost. An answer that came with the close or after it is a late answer to a closed run: never charged.
+        const chargeCutOff = (still) => {
+            if (!hold || !(cost > 0) || answeredAt == null || !still || still.status === 'running') return null;
+            return db.tx(async () => {
+                const row = await db.prepare('SELECT finished_at FROM search_monitor_runs WHERE id = ?').get(runId);
+                const closedAt = row && row.finished_at ? Date.parse(row.finished_at) : NaN;
+                if (!(Number.isFinite(closedAt) && answeredAt < closedAt)) return null;
+                const took = await keys.cutOffCharge(hold.ref, { cost_usd: cost });
+                if (took == null) return null;
+                await db.prepare('UPDATE search_monitor_runs SET cost_usd = ? WHERE id = ?').run(usd(took), runId);
+                return usd(took);
+            }).catch((e) => { log.warn(`[monitors] charge ${m.id} after its cut-off: ${e && e.message}`); return null; });
+        };
         // What the answer cost is charged first, on its own: the original hold settles at that cost in one statement that
         // commits by itself, before any of the run's bookkeeping. That bookkeeping runs in transactions the database may
         // roll back and run again (40001/40P01), and another process's tick past the timeout can take the row between the
@@ -267,7 +285,10 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             }
             // Closed meanwhile as cut off (the settle above then charged nothing: the tick settled the hold already), or gone
             // with its monitor: what it found is not kept, so the next run still finds it new, and nothing is sent.
-            if (!won) return { id: runId, status: 'error', new_count: 0, cost_usd: still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
+            if (!won) {
+                const took = await chargeCutOff(still);
+                return { id: runId, status: 'error', new_count: 0, cost_usd: took != null ? took : still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
+            }
             const fresh = [];
             if (out) {
                 for (const r of out.results || []) {
@@ -296,7 +317,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 .run(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, owed ? JSON.stringify(owed) : null, runId);
             await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), error, iso(now()), m.id);
             return { id: runId, status: error ? 'error' : 'ok', new_count: fresh.length, cost_usd: usd(cost), ...(error ? { error } : {}), ...(feed ? { feed } : {}), kept };
-        }).catch((e) => { told = []; return ended(m, runId, started, hold, cost, e); });
+        }).catch((e) => { told = []; return ended(m, runId, started, hold, cost, e, chargeCutOff); });
         const { kept, ...result } = end;
         for (const x of told) await webhooks.findFeed(x).catch((e) => log.warn(`[find-feeds] ${m.id} ${x.event && x.event.type} ${x.event && x.event.id} webhook: ${e && e.message}`));
         if (kept && kept.length && !m.feed && webhooks && typeof webhooks.emit === 'function') {
@@ -314,13 +335,16 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
      *  for the tick. This failing too leaves the row running with its ref, and the hold is settled at that cost on its
      *  own (the cost written on the ref before the end may have failed as well), so the tick past the timeout closes the
      *  row at the charge it reads from the key's usage. It never throws. */
-    async function ended(m, runId, started, hold, cost, cause) {
+    async function ended(m, runId, started, hold, cost, cause, chargeCutOff) {
         const why = `the run's end could not be written: ${String((cause && cause.message) || 'unknown').slice(0, 200)}`;
         log.warn(`[monitors] end ${m.id}: ${cause && cause.message}`);
         try {
             return await db.tx(async () => {
                 const still = await db.prepare('SELECT status, cost_usd FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
-                if (!still || still.status !== 'running') return { id: runId, status: 'error', new_count: 0, cost_usd: still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
+                if (!still || still.status !== 'running') {
+                    const took = await chargeCutOff(still);
+                    return { id: runId, status: 'error', new_count: 0, cost_usd: took != null ? took : still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
+                }
                 let owed = null;
                 if (hold) {
                     await db.tx(async () => { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); }).catch((e) => {
@@ -379,9 +403,12 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             if (ref) {
                 if (!keys) throw new Error('no Exchange keys here');
                 const h = await keys.resume(ref);        // null: settled already, so nothing is held
-                const owed = ref.cost_usd != null && Number.isFinite(Number(ref.cost_usd)) ? Number(ref.cost_usd) : Number(cur.cost_usd) || 0;
-                // A running run settles at the cost its answer wrote on the ref (0 when it never answered).
-                if (h) await h.settle({ cost_usd: owed });
+                const priced = ref.cost_usd != null && Number.isFinite(Number(ref.cost_usd));
+                const owed = priced ? Number(ref.cost_usd) : Number(cur.cost_usd) || 0;
+                // A running run settles at the cost its answer wrote on the ref. One without a cost there (it never
+                // answered, or its writes after the answer failed) is given back at no charge as a cut-off: its process,
+                // if it is alive with an answer from before this close, charges that answer on it (runIt).
+                if (h) await h.settle(running && !priced ? { cost_usd: 0, cutOff: true } : { cost_usd: owed });
                 const u = await db.prepare("SELECT cost_usd FROM exchange_key_usage WHERE id = ? AND key_id = ? AND status <> 'reserved'").get(String(ref.id), String(ref.key_id));
                 charged = u ? usd(u.cost_usd) : null;
             }

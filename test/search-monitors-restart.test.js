@@ -253,15 +253,21 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // tick-during-fallback-resume: the save fails and the tick comes in inside the settle that follows, after it read
         // the hold still reserved and before it settles it. That settle holds the run's row locked, so the tick (skipping
         // the row in PostgreSQL, waiting for it in PGlite) never settles the hold at $0 under it: $0.02, once.
-        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false } = {}) => {
-            const keyR = await keyFor(owner);
+        // both-writes-fail-before-lock: the first save and the first settle both fail, and the healthy tick (a millisecond
+        // after the answer) runs to its end before the run locks its row: it finds a ref without a cost and gives the hold
+        // back at $0. The answer came before that cut-off, so the run charges its $0.02 on that usage row afterwards, once;
+        // a tick after the recovery finds the $0.02 settled. A tick before the answer (the same millisecond) is a cut-off the
+        // answer came after: that late answer charges nothing, whatever its writes did.
+        const ownerR = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';   // an owner of its own, below its monitor limit
+        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false } = {}) => {
+            const keyR = await keyFor(ownerR);
             const tickProc = boot();
             let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false;
             const cost = /^UPDATE search_monitor_runs SET hold = \? WHERE id = \? AND status = 'running'$/;
             // The tick after the save comes in before the next transaction the run starts outside one (its end).
             const raceDb = { tx: async (fn, o) => {
                 if (closing && !db.inTransaction()) { const c = closing; closing = null; await c; }
-                if (armed && !db.inTransaction()) { armed = false; ticked++; await tickProc.tick(); }
+                if (armed && !db.inTransaction()) { armed = false; ticked++; at += 1; await tickProc.tick(); }
                 return db.tx(fn, o);
             }, prepare: (sql) => {
                 const st = db.prepare(sql);
@@ -269,8 +275,9 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                 return { ...st, run: async (...a) => {
                     const fails = saveFails > 0;
                     if (fails) saveFails--;
-                    // After a save that took, or one the locked recovery made (a failed one on its own is followed by that recovery).
-                    if (!beforeAnswer && !duringResume && (!fails || db.inTransaction())) armed = true;
+                    // After any save, the first failed one too (the tick then comes in before the recovery locks the row);
+                    // afterRecovery: only after a save that took, or one the locked recovery made.
+                    if (!beforeAnswer && !duringResume && (!afterRecovery || !fails || db.inTransaction())) armed = true;
                     if (fails) throw new Error('connection reset');
                     return st.run(...a);
                 } };
@@ -289,9 +296,9 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             } } : k;
             const firstFails = { ...kr, reserve: async (...a) => ({ ...(await kr.reserve(...a)), settle: async () => { throw new Error('connection reset'); } }) };
             const proc = createMonitors({ db: raceDb, search: slow, keys: firstFails, webhooks, now: clock, log: quiet, CHARGE });
-            const monR = await proc.create(owner, { ...body, name }, { keyId: keyR.id });
+            const monR = await proc.create(ownerR, { ...body, name }, { keyId: keyR.id });
             const before = sent.length;
-            const run = await proc.runNow(owner, monR.id).catch((e) => ({ threw: e.message }));
+            const run = await proc.runNow(ownerR, monR.id).catch((e) => ({ threw: e.message }));
             await closing;
             assert.equal(run.threw, undefined, run.threw);
             assert.equal(ticked, 1, `${name}: the other process's tick ran`);
@@ -305,6 +312,8 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             ['Saved-cost race lanterns', {}, 0.02],
             ['Unanswered race lanterns', { beforeAnswer: true }, 0],
             ['Resume race lanterns', { failSave: true, duringResume: true }, 0.02],
+            ['Both-writes-fail after-recovery lanterns', { failSave: true, afterRecovery: true }, 0.02],
+            ['Both-writes-fail pre-answer lanterns', { failSave: true, beforeAnswer: true }, 0],
         ]) {
             const r = await costRace(name, opts);
             assert.ok(near(r.money.spent, spent) && near(r.money.reserved, 0), `${name}: $${spent} once, nothing held: ${JSON.stringify(r.money)}`);
@@ -316,7 +325,24 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             assert.deepEqual(r.row, ['error', 'the service restarted while this run was going; the next run searches again', spent, null], `${name}: closed by the tick: ${JSON.stringify(r.row)}`);
             assert.equal(r.events, 0, `${name}: the closed run sends nothing`);
         }
-        ok('a tick after a run\'s cost save failed, or inside the settle that follows, still charges what its answer cost, once');
+        // cut-off-charge: a hold given back as a cut-off is charged by its usage id once, never past what is left of the cap,
+        // and a hold settled the ordinary way (or still held) is never charged this way.
+        {
+            const keyK = await keyFor(ownerR);
+            const cut = await keys.reserve(await keyRow(keyK.id), 'search:/v1/search/monitors', false, 0.05, true);
+            assert.equal(await keys.cutOffCharge(cut.ref, { cost_usd: 0.02 }), null, 'a hold still held is not charged this way');
+            await (await keys.resume(cut.ref)).settle({ cost_usd: 0, cutOff: true });
+            assert.deepEqual(await monthOf(keyK.id), { spent: 0, reserved: 0 }, 'a cut-off gives the hold back at no charge');
+            const rest = await keys.reserve(await keyRow(keyK.id), 'search:/v1/search/monitors', false, 0.99, true);
+            assert.ok(near(await keys.cutOffCharge(cut.ref, { cost_usd: 0.02 }), 0.01), 'never past what is left of the cap');
+            assert.equal(await keys.cutOffCharge(cut.ref, { cost_usd: 0.02 }), null, 'once');
+            assert.equal(await keys.cutOffCharge({ ...cut.ref, free: true }, { cost_usd: 0.02 }), null);
+            await rest.settle({ cost_usd: 0.03 });
+            assert.equal(await keys.cutOffCharge(rest.ref, { cost_usd: 0.02 }), null, 'a settled hold is not charged again');
+            const mk = await monthOf(keyK.id);
+            assert.ok(near(mk.spent, 0.04) && near(mk.reserved, 0), JSON.stringify(mk));
+        }
+        ok('a tick after a run\'s cost save failed (its first settle failing too, before its row is locked), or inside the settle that follows, still charges what its answer cost, once; a late answer charges nothing');
 
         // tick-between-cost-attempts: the run answers ($0.02 of a $0.05 hold) past the timeout, and the first transaction it
         // then starts with its row locked is rolled back by the database (40001, thrown at the end of its callback, before

@@ -159,11 +159,15 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
         return {
             amount,
             ref: { id, key_id: keyId, free: !!free },   // enough to take the hold up again after a restart
-            async settle({ cost_usd, tokens_in = 0, tokens_out = 0 } = {}) {
+            // cutOff: the hold is given back at no charge because the call was cut off (its process stopped, as far as
+            // anyone can tell) before it said what it cost. Its usage row says 'cut_off', not 'settled', so the process
+            // that ran it, should it turn out to be alive with an answer that came before that cut-off, can still charge
+            // that answer on it, once (cutOffCharge).
+            async settle({ cost_usd, tokens_in = 0, tokens_out = 0, cutOff = false } = {}) {
                 if (settled) return;
                 settled = true;
-                const known = Number.isFinite(cost_usd) && cost_usd >= 0;
-                const cost = known ? cost_usd : amount;
+                const known = cutOff || (Number.isFinite(cost_usd) && cost_usd >= 0);
+                const cost = cutOff ? 0 : known ? cost_usd : amount;
                 await db
                     .prepare(
                         `WITH moved AS (
@@ -174,7 +178,7 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
                             reserved = GREATEST(0, reserved - ?::double precision)
                         WHERE key_id = ? AND month = ? AND NOT ?::boolean AND EXISTS (SELECT 1 FROM moved)`,
                     )
-                    .run(cost, tokens_in, tokens_out, known ? 'settled' : 'unresolved', id, cost, amount, keyId, month, !!free);
+                    .run(cost, tokens_in, tokens_out, cutOff ? 'cut_off' : known ? 'settled' : 'unresolved', id, cost, amount, keyId, month, !!free);
             },
         };
     }
@@ -185,6 +189,33 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
         if (!row) return null;
         return held({ id: ref.id, keyId: row.key_id, month: String(row.day).slice(0, 7), amount: Number(row.cost_usd) || 0, free: !!ref.free });
     }
+    /** What a call cut off at no charge (settle({ cutOff: true })) cost after all, charged on its usage row by id: once
+     *  (only the call that moves the row off 'cut_off' charges the month), never past what is left of the key's monthly
+     *  cap (its hold went back with the cut-off), and never on a free hold. The caller decides that the answer came before
+     *  the cut-off. Returns what was charged, or null when there is nothing to charge (not cut off, charged already, gone). */
+    async function cutOffCharge(ref, { cost_usd } = {}) {
+        if (!ref || typeof ref.id !== 'string' || typeof ref.key_id !== 'string' || ref.free) return null;
+        if (!(Number.isFinite(cost_usd) && cost_usd > 0)) return null;
+        const row = await db
+            .prepare(
+                `WITH t AS (
+                    SELECT u.id, m.key_id, m.month,
+                        LEAST(?::double precision, GREATEST(0::double precision, k.monthly_cap_usd - m.spent - m.reserved)) AS take
+                    FROM exchange_key_usage u
+                    JOIN exchange_api_keys k ON k.id = u.key_id
+                    JOIN exchange_key_months m ON m.key_id = u.key_id AND m.month = substr(u.day, 1, 7)
+                    WHERE u.id = ? AND u.key_id = ? AND u.status = 'cut_off'
+                    FOR UPDATE OF m
+                ), moved AS (
+                    UPDATE exchange_key_usage x SET cost_usd = t.take, status = 'settled' FROM t
+                    WHERE x.id = t.id AND x.status = 'cut_off' RETURNING t.take, t.key_id, t.month
+                )
+                UPDATE exchange_key_months y SET spent = y.spent + moved.take FROM moved
+                WHERE y.key_id = moved.key_id AND y.month = moved.month RETURNING moved.take AS take`,
+            )
+            .get(cost_usd, ref.id, ref.key_id);
+        return row ? Number(row.take) : null;
+    }
     async function usage(owner) {
         return {
             rows: await db
@@ -194,6 +225,6 @@ function createKeys({ db, clock = { now: () => Date.now() } }) {
                 .all(owner),
         };
     }
-    return { list, create, revoke, resolve, reserve, resume, active, usage };
+    return { list, create, revoke, resolve, reserve, resume, cutOffCharge, active, usage };
 }
 module.exports = { createKeys };
