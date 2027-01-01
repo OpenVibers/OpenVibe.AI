@@ -206,21 +206,27 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         // rollback and the retry: it finds the hold settled and closes the run at the charge it reads from the key's
         // usage, never at 0 from a ref whose cost a rolled-back write had put there. A tick that gave the hold back first
         // (the run was closed before its answer) leaves this settle nothing to move: a settle moves the usage row once.
-        // A settle that fails leaves the hold held: then what the answer cost goes on the ref on the row, so a run whose
-        // end is never written (the database failing it on every attempt, or the process stopping here) is settled at
-        // that cost by whoever closes it, never given back as if nothing were spent. A save that fails leaves a ref
-        // without that cost, which another process's tick would settle at 0 before this run's end takes the row: the
-        // hold is then taken up from its ref and settled at that cost here and now, before the end (the tick then finds
-        // it settled and reads that charge from the key's usage). A settle that fails too saves the cost on the ref once
-        // more, so the tick still settles that cost; and the end settles at it again either way.
+        // Before that settle, what the answer cost goes on the ref on the running row, in one statement that commits by
+        // itself: from then on another process's tick past the timeout settles the hold at that cost, never at 0, even if
+        // it comes in the moment a settle here fails (before any recovery below could lock the row). A run whose end is
+        // never written (the database failing it on every attempt, or the process stopping here) is so settled at that
+        // cost by whoever closes it, never given back as if nothing were spent. A run the tick closed first (before its
+        // answer) is not running, so nothing is written on it.
+        // Only when that save and the settle both fail is the hold held with a ref that lacks the cost: the hold is then
+        // taken up from its ref and settled at that cost here and now, before the end (the tick then finds it settled and
+        // reads that charge from the key's usage), or, that failing too, the cost is saved on the ref once more, so the
+        // tick still settles that cost; and the end settles at it again either way.
         // That recovery runs with the run's row locked, as closeCutOff() and the end lock it: a tick cannot take the hold
         // up between the settle reading it held and settling it (it would settle at 0 first, and this settle then move
         // nothing); it skips the row, and next round finds the hold settled. Each write is a savepoint, so one that fails
         // undoes only itself and the lock stays. A run the tick closed first has nothing left to save or settle.
+        const costRef = () => (hold ? JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }) : null);
+        const savedFirst = !!hold && await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(costRef(), runId)
+            .then(() => true, (e) => { log.warn(`[monitors] cost ${m.id} after its answer: ${e && e.message}`); return false; });
         const settledFirst = !!hold && await hold.settle({ cost_usd: cost })
             .then(() => true, (e) => { log.warn(`[monitors] settle ${m.id} after its answer: ${e && e.message}`); return false; });
-        if (hold && !settledFirst) {
-            const save = () => db.tx(() => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }), runId))
+        if (hold && !settledFirst && !savedFirst) {
+            const save = () => db.tx(() => db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(costRef(), runId))
                 .then(() => true, (e) => { log.warn(`[monitors] cost ${m.id}: ${e.message}`); return false; });
             const settleNow = () => db.tx(async () => { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); })
                 .then(() => true, (e) => { log.warn(`[monitors] settle ${m.id} after its cost save failed: ${e && e.message}`); return false; });
