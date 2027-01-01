@@ -54,6 +54,63 @@ function createSlowOffers({ clock = { now: () => Date.now() }, limitMs = 0 } = {
 }
 
 /**
+ * Candidates too slow for a route's callers who wait (2027-01-01: on default.json, Gemini's free Gemma 4 answered 175
+ * times in a day in 21 to 24 s and ran into the 30 s limit 160 times; each time the caller waited half a minute and
+ * another provider answered). Per route, provider and model, in memory per process like the measure above: a restart
+ * measures again. Only interactive attempts are noted, each against the limit it had.
+ *
+ *   note(route, provider, model, ms, limitMs)   one attempt: late when it took at least LATE_SHARE of its limit, or
+ *                                               ran into it (ms Infinity: a timeout or a cut)
+ *   behind(route, provider, model)              true while it steps back: at least MIN_SAMPLES recent attempts and at
+ *                                               least half of them late. After `pauseMs` one call at a time (the
+ *                                               breaker's half-open) takes it in its own place again: an answer in
+ *                                               time brings it back, a late one steps it back for another pause.
+ */
+const ROUTE_WINDOW_MS = 60 * 60000;
+const ROUTE_KEEP = 10;
+const LATE_SHARE = 0.8;
+
+function createRouteSpeed({ clock = { now: () => Date.now() }, pauseMs = 0 } = {}) {
+    const rows = new Map();   // route|provider|model → { w: [{ at, late }], backUntil, trialUntil }
+    const keyOf = (route, provider, model) => `${route || ''}|${provider}|${model || ''}`;
+    const pause = () => Math.max(0, Number(typeof pauseMs === 'function' ? pauseMs() : pauseMs) || 0);
+
+    function note(route, provider, model, ms, limitMs) {
+        if (!pause() || !(Number(limitMs) > 0)) return;
+        const key = keyOf(route, provider, model);
+        const now = clock.now();
+        const row = rows.get(key) || { w: [], backUntil: 0, trialUntil: 0, limit: 0 };
+        row.limit = Number(limitMs);
+        const late = !Number.isFinite(Number(ms)) || Number(ms) >= LATE_SHARE * Number(limitMs);
+        row.w = row.w.filter((x) => now - x.at < ROUTE_WINDOW_MS);
+        row.w.push({ at: now, late });
+        if (row.w.length > ROUTE_KEEP) row.w.splice(0, row.w.length - ROUTE_KEEP);
+        if (row.backUntil) {
+            // Stepped back: an answer in time (the trial, or a call it took after the others failed) brings it back
+            // with a fresh measure; a late one starts another pause.
+            if (late) { row.backUntil = now + pause(); row.trialUntil = 0; }
+            else { row.backUntil = 0; row.trialUntil = 0; row.w = [{ at: now, late }]; }
+        } else if (row.w.length >= MIN_SAMPLES && row.w.filter((x) => x.late).length * 2 >= row.w.length) {
+            row.backUntil = now + pause();
+        }
+        rows.set(key, row);
+    }
+    function behind(route, provider, model) {
+        if (!pause()) return false;
+        const row = rows.get(keyOf(route, provider, model));
+        if (!row || !row.backUntil) return false;
+        const now = clock.now();
+        if (now < row.backUntil || now < row.trialUntil) return true;
+        // The pause is over and no trial is out: this call takes it in its own place. If the call never reaches it
+        // (an earlier candidate answered), the trial lapses after one more pause and the next call takes it.
+        // A call that did reach it holds the trial until its answer or its limit (note): no second caller beside it.
+        row.trialUntil = now + Math.max(pause(), row.limit + 1000);
+        return false;
+    }
+    return { note, behind, pause };
+}
+
+/**
  * The first-answer limit: aborts the attempt after `ms` unless cleared, which the first
  * streamed delta does. The caller's own signal still cancels it. `stillCut()` is asked again when the limit is reached:
  * what was true when the call started (the next model had a free slot) may not be now, and then the attempt keeps its
@@ -72,4 +129,4 @@ function firstAnswerCut(ms, outer, stillCut = null) {
     if (timer.unref) timer.unref();
     return cut;
 }
-module.exports = { createSlowOffers, firstAnswerCut, WINDOW_MS, MIN_SAMPLES };
+module.exports = { createSlowOffers, createRouteSpeed, firstAnswerCut, WINDOW_MS, MIN_SAMPLES, LATE_SHARE };

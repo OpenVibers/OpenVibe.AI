@@ -249,6 +249,10 @@ function load(env = process.env) {
             // server/providers/slow-offers.js) only this long to start answering while another model can still take
             // the run; then the next model answers. Background runs keep their own room. 0 turns it off.
             firstAnswerMs: Math.max(0, Math.min(60000, int(env.AI_FIRST_ANSWER_MS, 10000))),
+            // A candidate that is often too slow on a route for a caller who waits (half of its recent interactive attempts
+            // there took 80 % of their limit or ran into it) is asked after the ones that answer in time, for this long;
+            // then one call at a time tries it in its place again (server/providers/slow-offers.js). 0 turns it off.
+            stepBackPauseMs: Math.max(0, Math.min(3600000, int(env.AI_STEP_BACK_PAUSE_MS, 600000))),
         },
         // AI Exchange P7 (PLAN §D/§E): alias routes ranked by measured evidence. Off by default; with the flag
         // off nothing is written and no order changes. The EWMA alpha, the minimum sample count below which

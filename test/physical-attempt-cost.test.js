@@ -602,6 +602,9 @@ async function main() {
             let skew = 0, fire = null;
             Date.now = () => realNow() + skew;
             h.config.routing.firstAnswerMs = LIMIT;
+            // This is about the cut, not the order: a slow offer stays first here (providers/slow-offers.js createRouteSpeed).
+            const pauseWas = h.config.routing.stepBackPauseMs;
+            h.config.routing.stepBackPauseMs = 0;
             try {
                 // Measured slow: four ordinary answers that each took (by the clock) longer than the limit.
                 offers.get('slowcap').answer = req => { skew += 2 * LIMIT; return json(200, ok(req)); };
@@ -633,6 +636,7 @@ async function main() {
             } finally {
                 global.setTimeout = realSetTimeout;
                 Date.now = realNow;
+                h.config.routing.stepBackPauseMs = pauseWas;
                 h.config.routing.firstAnswerMs = limitWas;
             }
         });

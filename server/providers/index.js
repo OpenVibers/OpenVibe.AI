@@ -70,7 +70,7 @@ const PHYSICAL_BILLING = new Set([...PHYSICAL_STOP, ...PHYSICAL_SKIP]);
 const { detectTask, capabilitiesOf, hardNeeds, rank, reasonFor, workKind, leadingText, preferredTarget, preferMatches } = require('./task');
 const modelCatalog = require('./model-catalog');
 const { createWarmCache } = require('./warm-cache');
-const { createSlowOffers, firstAnswerCut } = require('./slow-offers');
+const { createSlowOffers, createRouteSpeed, firstAnswerCut } = require('./slow-offers');
 const { createProviderMetrics } = require('./metrics');
 const { createVariantEvidence } = require('./bench-variant');
 const { createRoutingEvidence, POLICIES: EVIDENCE_POLICIES } = require('./evidence');
@@ -942,6 +942,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
     const answerWindows = new Map();   // provider|model → [{ at, empty }]
     // Offers too slow for a person who waits, and real timeouts in a row (server/providers/slow-offers.js).
     const slowOffers = createSlowOffers({ clock, limitMs: () => config.routing && config.routing.firstAnswerMs });
+    // Candidates that are often too slow on a route step behind the ones that answer in time there (slow-offers.js).
+    const routeSpeed = createRouteSpeed({ clock, pauseMs: () => config.routing && config.routing.stepBackPauseMs });
     /** Counts one answer; → { answers, empty } when this one put the offer past the rate, else null. */
     function countAnswer(key, model, empty) {
         const k = `${key}|${model || ''}`, now = clock.now();
@@ -2784,6 +2786,8 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         // A route that outlasts the provider's timeout (an image, space.build, wiki.write) takes its time by design.
         const quick = operation !== 'image' && !(route.options && route.options.outlast_provider_timeout);
         const personWaits = quick && latencyClass === latency.DEFAULT && !ctx.exact;
+        // How fast each candidate answers on this route is measured on interactive attempts only (routeSpeed).
+        const measureRoute = quick && latencyClass === latency.DEFAULT;
         const orderKind = features.includes('vision') ? 'vision' : features.includes('tools') ? 'tools' : operation;
         // A community machine measured slow gets the same first-answer limit while a person waits, when the network that
         // answers after it can take the run: the network's order as below (the owner's order, then candidates), and every
@@ -3137,6 +3141,25 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
         }
         // The plan ends here, before any candidate is tried: no provider request, no request-log row, no hold.
         if (ctx.planOnly) return { planOnly: true, order: await planOrder(list, explain, ranked), explain, maxAttempts };
+        // A candidate that is often too slow on this route (half of its recent attempts took most of their limit or ran
+        // into it) steps behind the ones that answer in time, for a caller who waits; a call that may wait keeps it in
+        // its place, with its longer limit. The order among the rest is kept, so free stays first among them. The host's
+        // own models are never moved. After a pause one call at a time tries it in its place again (slow-offers.js).
+        // Stepping back never costs it a call it had: one that stood within the chain's attempt budget in its own place
+        // is still asked after the budget is spent on the ones ahead of it (`pastBudget`, checked in the loop below).
+        const pastBudget = new Set();
+        if (personWaits && !ctx.routePin && !uncensored && list.length > 1) {
+            const inTime = [], back = [];
+            for (const [at, c] of list.entries()) {
+                const rec = await registry.getProvider(c.provider).catch(() => null);
+                const m = c.model || (rec && rec.default_model) || null;
+                const behind = rec && !isLocalModel(rec) && routeSpeed.behind(route.key, c.provider, m);
+                (behind ? back : inTime).push(c);
+                if (behind && at < maxAttempts && !singleAttempt) pastBudget.add(c);   // one attempt asked for is one
+            }
+            if (back.length && inTime.length) list = [...inTime, ...back];
+            else pastBudget.clear();
+        }
         // A person who waits (an interactive run the router may move on) is not kept on one slow model: is there a later
         // offer that may still take this run? Read-only, every check the loop below makes before it calls an offer, in
         // its order (12-23, Gemma 4 on Gemini): a later offer the loop would skip (its concurrency cap reached by another
@@ -3314,8 +3337,12 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                 if (ctx.logRequest) ctx.logRequest({ ...base, status: 'skipped', skip_reason: 'busy' });
                 continue;
             }
-            // L36 Y7: the fallback chain stops after three providers.
-            if (attemptsMade >= maxAttempts) break;
+            // L36 Y7: the fallback chain stops after three providers. A candidate stepped back for being slow that stood
+            // within those three in its own place is still asked (pastBudget, above).
+            if (attemptsMade >= maxAttempts && !pastBudget.has(c)) {
+                if (list.slice(i + 1).some((x) => pastBudget.has(x))) continue;
+                break;
+            }
             // The caller's local budget, decided with the claim (no await in between): work that waited for its turn, or
             // was handed the slot while a sibling still holds the other lane, is counted with that sibling's time.
             const localClaim = local ? localShare.claim(ctx) : null;
@@ -3543,6 +3570,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                     if (uncensored) { result.policy = 'uncensored'; result.label = tier.LABEL; }
                     const latency = Date.now() - t0;
                     if (quick) slowOffers.note(c.provider, model, latency);
+                    if (measureRoute) routeSpeed.note(route.key, c.provider, model, latency, timeoutMs);
                     // This attempt's part of the Balance settle: the answer's billed counts, and the adapter's earlier call on
                     // another model when it asked again (the run's totals carry that one too).
                     // The synthetic or estimated part rides along as unaccepted, as its request row says (a live viewer
@@ -3635,6 +3663,7 @@ function createProviderPool({ db, registry, config, clock = { now: () => Date.no
                         if (cut.fired && !(ctx.signal && ctx.signal.aborted) && !(physicalOffer && PHYSICAL_BILLING.has(err?.code))) err = Object.assign(new ProviderError(`no first answer within ${Math.round(firstAnswerMs / 1000)}s while a person waits; the next model answers`, { code: 'provider.timeout' }), { firstAnswerCut: true });
                     }
                     if (quick && err && err.code === 'provider.timeout') slowOffers.note(c.provider, model, Infinity);
+                    if (measureRoute && err && err.code === 'provider.timeout') routeSpeed.note(route.key, c.provider, model, Infinity, timeoutMs);
                     lastErr = err;
                     if (physicalOffer && PHYSICAL_STOP.has(err?.code)) throw err;
                     if (physicalOffer && PHYSICAL_SKIP.has(err?.code)) {
