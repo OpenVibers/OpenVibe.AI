@@ -526,8 +526,9 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
         };
         // The rent keeps the charge Billing answers (billing.credit-hold-settle-result@1 charge_nano_usd): Billing may
         // charge less than AI asked (a lower price-book margin, a capped hold), and the rent must show what was paid.
-        // A settle queued for a retry has no answer yet, so it keeps AI's own figure until the queue delivers it
-        // (settledLater below).
+        // A settle queued for a retry has no answer yet, so the rent records no charge until the queue delivers it
+        // (settledLater below): the retry may be refused (409/422, a row kept for review), and then Billing charged
+        // nothing.
         let paid = charged;
         let queued = false;
         try {
@@ -547,8 +548,13 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
                 throw err;
             }
         }
-        // A queued settle the queue already delivered (settledLater) keeps the charge Billing answered there.
-        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?' + (queued ? ' AND billing_settled_at IS NULL' : ''))
+        if (queued) {
+            // Settled as far as this rent goes (the queue owns the retry); a delivery that already landed keeps its charge.
+            await db.prepare('UPDATE own_endpoints SET billing_settled_at = COALESCE(billing_settled_at, ?), updated_at = ? WHERE id = ?')
+                .run(at(now()), at(now()), row.id);
+            return null;
+        }
+        await db.prepare('UPDATE own_endpoints SET billing_settled_at = ?, charged_nano = ?, updated_at = ? WHERE id = ?')
             .run(at(now()), paid.toString(), at(now()), row.id);
         return paid.toString();
     }
@@ -560,13 +566,50 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
     async function settledLater(queued, answer) {
         const key = String((queued && queued.id) || '');
         if (!key.startsWith('gpu-settle:')) return false;
-        const paid = billedCharge(answer);
-        if (paid == null) return false;
         const id = key.slice('gpu-settle:'.length);
+        const holdId = String(queued.hold_id || '');
+        let paid = billedCharge(answer);
+        if (paid == null) {
+            // Billing took the settle (a 2xx) but its charge cannot be read or stored: the rent keeps AI's own figure,
+            // as settle() does for the same answer, never no charge at all.
+            const row = await rowById(id);
+            if (!row || String(row.billing_hold_id || '') !== holdId) return false;
+            const inst = row.instance_id ? await db.prepare('SELECT spent_nano FROM gpu_instances WHERE id = ?').get(row.instance_id) : null;
+            paid = money.withMarkup(BigInt((inst && inst.spent_nano) || 0), row.markup_percent);
+        }
         const done = await db.prepare(`UPDATE own_endpoints SET charged_nano = ?, billing_settled_at = COALESCE(billing_settled_at, ?), updated_at = ?
                 WHERE id = ? AND billing_hold_id = ? RETURNING id`)
-            .get(paid.toString(), at(now()), at(now()), id, String(queued.hold_id || ''));
+            .get(paid.toString(), at(now()), at(now()), id, holdId);
         return Boolean(done);
+    }
+
+    /**
+     * A settled rent's charge follows what its queued settle came to. Recording Billing's answer after the queue
+     * delivered it may fail (the queue never undoes a delivery), and a rent the previous release queued was given
+     * AI's own figure before Billing answered. So a delivered settle (sent) gives the rent Billing's receipt (AI's
+     * own figure when the receipt cannot be read, as settle() keeps), and a refused one (review: Billing settled
+     * nothing under this key) leaves it at no charge. A pass only touches a rent still out of line, so it converges.
+     */
+    async function alignCharges() {
+        const rows = await db.prepare(`SELECT q.id, q.hold_id, q.status, q.receipt_charge_nano FROM own_endpoints o
+                JOIN credit_settle_queue q ON q.id = ('gpu-settle:' || o.id) COLLATE "default" AND q.hold_id = o.billing_hold_id COLLATE "default"
+                WHERE o.billing_settled_at IS NOT NULL AND (
+                    (q.status = 'review' AND o.charged_nano <> 0)
+                    OR (q.status = 'sent' AND CASE WHEN q.receipt_charge_nano IS NOT NULL AND q.receipt_charge_nano <= ${BIGINT_MAX.toString()}
+                        THEN o.charged_nano <> q.receipt_charge_nano ELSE o.charged_nano = 0 END))`).all();
+        let aligned = 0;
+        for (const q of rows || []) {
+            const id = String(q.id).slice('gpu-settle:'.length);
+            if (q.status === 'review') {
+                const res = await db.prepare(`UPDATE own_endpoints SET charged_nano = 0, updated_at = ? WHERE id = ? AND billing_hold_id = ? AND billing_settled_at IS NOT NULL
+                        AND EXISTS (SELECT 1 FROM credit_settle_queue WHERE id = ? AND hold_id = ? AND status = 'review')`)
+                    .run(at(now()), id, String(q.hold_id), String(q.id), String(q.hold_id));
+                if (changed(res)) aligned += 1;
+            } else if (await settledLater(q, { charge_nano_usd: q.receipt_charge_nano == null ? null : String(q.receipt_charge_nano) })) {
+                aligned += 1;
+            }
+        }
+        return aligned;
     }
 
     /**
@@ -671,7 +714,11 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
                 }
             }
         }
-        return { started, stopped, settled };
+        const aligned = await alignCharges().catch((err) => {
+            log.warn && log.warn('[own-endpoint] lining the charges up with the settle queue failed: ' + String(err && err.message));
+            return 0;
+        });
+        return { started, stopped, settled, aligned };
     }
 
     /**
