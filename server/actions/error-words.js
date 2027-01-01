@@ -26,5 +26,9 @@ const HERE = {
     'layout.suggest_slow': { words: 'The model took too long to suggest a layout.', next: 'Try again later.', action: 'retry_later' },
     'memory.discovery_changed': { words: 'The memory service holds different notes than when you looked.', next: 'Look again, then choose.', action: 'open' },
     'memory.service_disconnected': { words: 'The memory service was disconnected during the sync.', next: 'Connect it again to sync.', action: 'open' },
+    // Deleting a monitor whose cut-off run still holds part of its key's cap (server/search/monitors.js): it stays until the hold goes back.
+    // A monitor run closed by the restart tick, or its monitor deleted, before its hold on the key committed: it took no hold.
+    'search.monitor_run_closed': { words: 'This run was closed before it could set aside part of its key\'s monthly cap, so it did not search and nothing was charged.', next: 'The next run searches again.', action: 'open' },
+    'search.monitor_busy': { words: 'A run of this monitor still holds part of its key\'s monthly cap, so the monitor was not deleted yet.', next: 'Try again in a minute.', action: 'retry_later' },
 };
 module.exports = { ERROR_WORDS: { ...HERE, ...codes } };
