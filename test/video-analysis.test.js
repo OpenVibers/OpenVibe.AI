@@ -16,7 +16,8 @@
 //   - Media is asked as the token's verified person, never the body's on_behalf_of: on the download, the frame
 //     uploads, the frames route, an idempotent retry and a run made before the viewer was stored
 //   - a video deleted or made private later: the analysis, its list, its state, its frames (in Media or on this
-//     host) and its run hold back the report, the transcript and the frames; Media that cannot answer is an error
+//     host) and its run hold back the report, the transcript and the frames; Media that cannot answer is an error.
+//     A video named by attachment or Media URL too: Media is asked with a HEAD on the address the run read
 //   - the price: per minute of video and per depth
 //   - the cost: every speech-to-text window and every try of a frame asked again is in the run's cost
 //   - a real run on the real ffprobe and ffmpeg (skipped without them)
@@ -698,6 +699,167 @@ t.test('a video its person deletes or makes private later: the stored analysis, 
         assert.strictEqual(r.frame.status, 503);
         assert.strictEqual(r.run.status, 503);
     } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('a video named by attachment or Media URL that its person deletes later: Media is asked again, and the report is held back', async () => {
+    const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';
+    const ATTACHMENT = 'att_video_0001';
+    // OpenVibe.Media serving one attachment and one Media URL; `video` is what it says about both now.
+    let video = 'there'; const asked = [];
+    const server = nodeHttp.createServer((req, res) => {
+        asked.push(req.method + ' ' + req.url);
+        if (video === 'down') { res.writeHead(502); res.end(); return; }
+        if (video === 'there' && (req.url === '/a/' + ATTACHMENT + '/video.mp4' || req.url === '/video.mp4')) { res.writeHead(200, { 'Content-Type': 'video/mp4' }); res.end(FIXTURE); return; }
+        res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{}');
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const media = { url: 'http://127.0.0.1:' + server.address().port, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }) };
+    const seam = await modelSeam();
+    const h = await service({ tools: fakeTools({ duration: 30, cuts: [5] }), media, seam });
+    const asPerson = token('live', ALL, { extra: { on_behalf_of: PERSON } });
+    const obo = { type: 'user', id: PERSON };
+    const read = async (id) => ({
+        whole: await request(h.base, 'GET', '/api/v1/video-analyses/' + id, { tok }),
+        state: await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/state', { tok }),
+        list: await request(h.base, 'GET', '/api/v1/video-analyses', { tok: asPerson }),
+        frame: await request(h.base, 'GET', '/api/v1/video-analyses/' + id + '/frames/0', { tok }),
+        run: await request(h.base, 'GET', '/api/v1/runs/' + id, { tok: asPerson }),
+    });
+    const exported = async () => {
+        const part = await require('../server/account-data').create({ db: h.db, runs: h.runs, log: { info() {}, warn() {}, error() {} } }).exportPart(PERSON);
+        return Object.fromEntries(part.files.map((f) => [f.name, f.content]));
+    };
+    try {
+        const bodies = [
+            { attachment_id: ATTACHMENT, depth: 'quick', on_behalf_of: obo, idempotency_key: 'va-attach-0001' },
+            { url: media.url + '/video.mp4', depth: 'quick', on_behalf_of: obo, idempotency_key: 'va-url-0001' },
+        ];
+        const ids = [];
+        for (const body of bodies) {
+            const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body });
+            assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+            ids.push(created.body.video_analysis.id);
+            assert.strictEqual((await waitFor(h.base, ids[ids.length - 1])).status, 'succeeded');
+        }
+        for (const id of ids) {
+            const r = await read(id);
+            assert.ok(r.whole.body.video_analysis.report && r.whole.body.video_analysis.report.summary, 'the report is there: ' + r.whole.text.slice(0, 300));
+            assert.strictEqual(r.whole.body.video_analysis.withheld, false);
+            assert.strictEqual(r.frame.status, 200, r.frame.text.slice(0, 200));
+            assert.ok(r.run.body.run.output && r.run.body.run.output.summary, 'the run has its output');
+        }
+
+        // The person deletes the video in Media: nothing it showed or said is served any more, anywhere.
+        video = 'gone'; asked.length = 0;
+        for (const id of ids) {
+            const r = await read(id);
+            const whole = r.whole.body.video_analysis;
+            assert.strictEqual(r.whole.status, 200, r.whole.text.slice(0, 200));
+            assert.strictEqual(whole.status, 'succeeded');
+            assert.strictEqual(whole.withheld, true, 'Media is asked again for ' + JSON.stringify(whole.input));
+            assert.strictEqual(whole.report, null, 'no report, no transcript, no summary');
+            assert.deepStrictEqual(whole.frames, []);
+            assert.ok(whole.steps.length > 0, 'the steps are still shown');
+            assert.strictEqual(r.state.body.video_analysis.withheld, true);
+            assert.deepStrictEqual(r.state.body.video_analysis.frames, []);
+            const listed = r.list.body.video_analyses.find((x) => x.id === id);
+            assert.strictEqual(listed.report, null, 'the list holds it back too');
+            assert.strictEqual(r.frame.status, 404, r.frame.text.slice(0, 200));
+            assert.strictEqual(r.frame.body.code, 'media.not_readable');
+            assert.strictEqual(r.run.status, 200, r.run.text.slice(0, 200));
+            assert.strictEqual(r.run.body.run.output, null, 'the run holds back its output');
+        }
+        assert.ok(asked.includes('HEAD /a/' + ATTACHMENT + '/video.mp4') && asked.includes('HEAD /video.mp4'), 'Media is asked with a HEAD on the address the run read: ' + asked.join(', '));
+        // The same request again, with its idempotency key: Media's "no" is the answer, never the old analysis.
+        const again = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body: bodies[0] });
+        assert.strictEqual(again.status, 404, again.text.slice(0, 300));
+        assert.strictEqual(again.body.code, 'media.not_readable');
+        // The person's account export leaves the report and the run's output out too.
+        const files = await exported();
+        for (const id of ids) {
+            assert.strictEqual(files['video-analyses.json'].find((x) => x.id === id).report, null, 'the export holds back the report');
+            assert.strictEqual(files['runs.json'].find((x) => x.id === id).output, null, 'the export holds back the run\'s output');
+        }
+
+        // Media cannot answer: an error, never the stored analysis.
+        video = 'down';
+        const r = await read(ids[0]);
+        assert.strictEqual(r.whole.status, 503, r.whole.text.slice(0, 200));
+        assert.ok(!r.whole.text.includes('README'), 'nothing of the analysis is in the error');
+        assert.strictEqual(r.state.status, 503);
+        assert.strictEqual(r.list.status, 503);
+        assert.strictEqual(r.frame.status, 503);
+        assert.strictEqual(r.run.status, 503);
+        await assert.rejects(exported(), 'a failed check is never an export with the report in it');
+    } finally { await h.stop(); await media.close(); await seam.close(); }
+});
+
+t.test('the recheck asks Media itself, not Cloudflare\'s copy, and takes Media\'s hand-off to its storage for a yes', async () => {
+    const PERSON = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS';
+    const ATTACHMENT = 'att_video_0002';
+    const listen = async (handler) => {
+        const server = nodeHttp.createServer(handler);
+        await new Promise((r) => server.listen(0, '127.0.0.1', r));
+        return { url: 'http://127.0.0.1:' + server.address().port, close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }) };
+    };
+    // Object storage: the URL Media hands out is presigned for GET, so a HEAD on it is refused.
+    const storage = await listen((req, res) => {
+        if (req.method !== 'GET') { res.writeHead(403, { 'Content-Type': 'application/xml' }); res.end('<Error><Code>SignatureDoesNotMatch</Code></Error>'); return; }
+        res.writeHead(200, { 'Content-Type': 'video/mp4' }); res.end(FIXTURE);
+    });
+    // OpenVibe.Media itself (the internal origin): `attachment` is what it says about the attachment now.
+    let attachment = 'there'; const asked = [];
+    const answer = (req, res, { edge }) => {
+        if (req.url === '/v/vod_0002') { res.writeHead(302, { Location: storage.url + '/b2/vod_0002.mp4?X-Amz-Signature=abc' }); res.end(); return; }
+        if (req.url === '/v/vod_elsewhere') { res.writeHead(302, { Location: 'https://elsewhere.test/vod.mp4' }); res.end(); return; }
+        if (req.url === '/a/' + ATTACHMENT + '/video.mp4' && (edge || attachment === 'there')) { res.writeHead(200, { 'Content-Type': 'video/mp4', 'Cache-Control': 'public, max-age=31536000, immutable' }); res.end(FIXTURE); return; }
+        res.writeHead(404, { 'Content-Type': 'application/json' }); res.end('{}');
+    };
+    const media = await listen((req, res) => { asked.push('media ' + req.method + ' ' + req.url); answer(req, res, { edge: false }); });
+    // Cloudflare in front of the public origin: it still holds the attachment's year-long copy (the purge is not confirmed yet).
+    const edge = await listen((req, res) => { asked.push('edge ' + req.method + ' ' + req.url); answer(req, res, { edge: true }); });
+    const seam = await modelSeam();
+    const h = await service({ tools: fakeTools({ duration: 30, cuts: [5] }), media, seam, env: { OV_MEDIA_URL: edge.url, AI_MEDIA_STORAGE_HOSTS: '127.0.0.1' } });
+    const asPerson = token('live', ALL, { extra: { on_behalf_of: PERSON } });
+    const obo = { type: 'user', id: PERSON };
+    const whole = async (id) => request(h.base, 'GET', '/api/v1/video-analyses/' + id, { tok });
+    try {
+        const ids = {};
+        for (const [name, body] of Object.entries({
+            attachment: { attachment_id: ATTACHMENT, depth: 'quick', on_behalf_of: obo },
+            offloaded: { url: edge.url + '/v/vod_0002', depth: 'quick', on_behalf_of: obo },
+        })) {
+            const created = await request(h.base, 'POST', '/api/v1/video-analyses', { tok: asPerson, body });
+            assert.strictEqual(created.status, 202, created.text.slice(0, 300));
+            ids[name] = created.body.video_analysis.id;
+            assert.strictEqual((await waitFor(h.base, ids[name])).status, 'succeeded', name);
+        }
+
+        // A recording Media has moved to object storage is still there: Media answers the HEAD with its 302 to a
+        // GET-presigned URL, and the storage's refusal of a HEAD is not Media's "no".
+        asked.length = 0;
+        const offloaded = await whole(ids.offloaded);
+        assert.strictEqual(offloaded.status, 200, offloaded.text.slice(0, 200));
+        assert.strictEqual(offloaded.body.video_analysis.withheld, false, 'a video Media still hands out keeps its report: ' + asked.join(', '));
+        assert.ok(offloaded.body.video_analysis.report && offloaded.body.video_analysis.report.summary);
+        assert.ok(asked.includes('media HEAD /v/vod_0002'), 'Media itself is asked: ' + asked.join(', '));
+        assert.ok(!asked.some((x) => x.startsWith('edge ')), 'never the edge: ' + asked.join(', '));
+
+        // The person deletes the attachment. Media says 404; Cloudflare's copy still answers 200 until the purge lands.
+        attachment = 'gone'; asked.length = 0;
+        const gone = await whole(ids.attachment);
+        assert.strictEqual(gone.status, 200, gone.text.slice(0, 200));
+        assert.strictEqual(gone.body.video_analysis.withheld, true, 'Media\'s answer, not the edge\'s: ' + asked.join(', '));
+        assert.strictEqual(gone.body.video_analysis.report, null);
+        const run = await request(h.base, 'GET', '/api/v1/runs/' + ids.attachment, { tok: asPerson });
+        assert.strictEqual(run.body.run.output, null, 'the run holds back its output too');
+        assert.ok(asked.includes('media HEAD /a/' + ATTACHMENT + '/video.mp4') && !asked.some((x) => x.startsWith('edge ')), asked.join(', '));
+
+        // A Media redirect to a host that is neither Media nor its storage is no answer: an error, never a "yes".
+        const source = createSource({ config: { media: { publicUrl: edge.url, internalUrl: media.url, storageHosts: ['127.0.0.1'] } } });
+        await assert.rejects(source.stillThere({ url: edge.url + '/v/vod_elsewhere' }), (err) => err.status === 503);
+        assert.strictEqual(await source.stillThere({ url: edge.url + '/v/vod_0002' }), true);
+    } finally { await h.stop(); await media.close(); await edge.close(); await storage.close(); await seam.close(); }
 });
 
 t.test('a host without ffprobe, and a video it cannot read: the run says why', async () => {

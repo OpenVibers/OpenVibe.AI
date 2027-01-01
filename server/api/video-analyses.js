@@ -21,6 +21,7 @@ const fs = require('fs');
 const { AiError, sendError } = require('../util');
 const { CAPS, namespaceAllowed } = require('../auth');
 const { INPUT_SCHEMA } = require('../video-analysis/schema');
+const { namesVideo } = require('../video-analysis/source');
 
 function videoAnalysesRouter({ config, runs, auth, videoAnalysis, store, mediaStore = null, log = console }) {
     if (!videoAnalysis || !store) return express.Router();
@@ -46,10 +47,11 @@ function videoAnalysesRouter({ config, runs, auth, videoAnalysis, store, mediaSt
 
     /**
      * Does Media still let the run's verified viewer read the video? Asked now, on every read: a person may delete
-     * the video or narrow its sharing after the analysis. Only a Media "no" is false; a failure is an error.
+     * the video or narrow its sharing after the analysis, whether it was a Media object, an attachment or a Media URL.
+     * Only a Media "no" is false; a failure is an error.
      */
     async function readable(va) {
-        if (!va.input || va.input.media_id == null) return true;
+        if (!namesVideo(va.input)) return true;
         if (typeof runs.videoAnalysisReadable !== 'function') throw new AiError(503, 'media.unavailable', 'Media access cannot be checked on this service');
         return await runs.videoAnalysisReadable(va.id, va.input);
     }

@@ -29,6 +29,7 @@
  */
 const { createAccountData, TOPICS } = require('openvibe-sdk/account-data');
 const { removeOrphanFrames } = require('./video-analysis/store');
+const { namesVideo } = require('./video-analysis/source');
 const { eraseBatches } = require('./batch/erased');
 
 const ledger = 'money records: the ledger must still balance and reconcile, and the books are kept as the billing policy requires';
@@ -197,8 +198,9 @@ async function extraExport(db, subject, { rowLimit = 5000, runs = null } = {}) {
     for (const va of videos.slice(0, limit)) {
         const mediaId = mediaIdOf(va.input, va.media_id);
         let readable = true;
-        if (mediaId != null) {
-            const input = { ...objectOf(va.input), media_id: mediaId };
+        // A video named by attachment or Media URL is asked about too: Media says whether it still serves it.
+        if (mediaId != null || namesVideo(objectOf(va.input))) {
+            const input = { ...objectOf(va.input), ...(mediaId != null ? { media_id: mediaId } : {}) };
             readable = await readableFor(runs && runs.videoAnalysisReadable && ((id) => runs.videoAnalysisReadable(id, input)), va.id);
         }
         analyses.push(readable ? { ...va, withheld: false } : { ...va, report: null, withheld: true });
