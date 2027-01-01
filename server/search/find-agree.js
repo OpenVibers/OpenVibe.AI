@@ -175,6 +175,7 @@ function kanaWritten(text) {
  * How many words of the name, from all[i - 1] back, a text in kanaWritten order writes in a row, when all[i - 1] is
  * written in the katakana word els[j] from cut: the words before it in that word ("ウォータープルーフ" of
  * "ウォータープルーフブーツ"), then in the pieces and katakana words before ("ソニック ブーツ" is two of "Sonic Boots 2").
+ * When all[i - 1] is the piece els[j] itself, cut is 0 and the walk starts at the element before it ("ソニック Boots").
  */
 function phraseBack(all, i, els, j, cut) {
     let n = 1;
@@ -211,6 +212,13 @@ function clashes(name, given) {
             seen.push([n, there[j + 1]]);
         });
         els.forEach((e, j) => {
+            // A Latin word before the number is walked back the same way as a katakana one: "ソニック ブーツ 3 / ソニック Boots 2"
+            // writes two of the name's words before 2 as well as before 3.
+            if ('piece' in e) {
+                const after = els[j + 1];
+                if (e.piece === all[i - 1] && after && /^\d+$/.test(after.piece || '')) seen.push([phraseBack(all, i, els, j, 0), after.piece]);
+                return;
+            }
             if (!e.kana || !/^\d+$/.test(e.next || '')) return;
             const from = startBefore(all[i - 1], e.kana, e.kana.key.length);
             if (from >= 0) seen.push([phraseBack(all, i, els, j, from), e.next]);

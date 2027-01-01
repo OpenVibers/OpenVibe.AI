@@ -94,6 +94,16 @@ const PAGES = {
         assert.equal(found(name, text), want, `two-model-families: ${name} in ${text}`);
         assert.equal(namedBy(name, '', text), want, `two-model-families: the link given, ${name} in ${text}`);
     }
+    // mixed-ending: the model word before the number in Latin letters after a katakana one is walked back the same way, so
+    // ソニック Boots 2 is as much a Sonic Boots 2 as ソニック ブーツ 2, and マリオ Boots 2 is still Mario's.
+    for (const [name, text, want] of [
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック Boots 2', true], ['Sonic Boots 2', 'ソニック ブーツ 3 / マリオ Boots 2', false],
+        ['Sonic Boots 2', 'ソニック ブーツ 3 / ソニック ブーツ 2', true], ['Sonic Boots 2', 'ソニック Boots 3 / マリオ Boots 2', false],
+        ['Sonic Boots 2', 'ソニック Boots 3 / ソニック Boots 2', true], ['Sonic Boots 2', 'ソニックBoots2', true],
+    ]) {
+        assert.equal(found(name, text), want, `mixed-ending: ${name} in ${text}`);
+        assert.equal(namedBy(name, '', text), want, `mixed-ending: the link given, ${name} in ${text}`);
+    }
     ok('two-model-families: the name\'s number after another family\'s model word is that family\'s, no Sonic Boots 2');
 
     // Nor does such a page speak for the thing with a price it writes; a page with no number of a model still does.
