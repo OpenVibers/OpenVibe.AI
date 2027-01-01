@@ -36,7 +36,9 @@ t.test('boot: a slow free offer first, a quick one next', async () => {
         return { text: 'slow answer', model: 'gemma-sim', usage: { input: 3, output: 2 } };
     });
     fast = await seamServer(() => ({ text: 'quick answer', model: 'quick-sim', usage: { input: 3, output: 2 } }));
-    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '1', AI_PROVIDER_RETRY_DELAY_MS: '50', AI_BREAKER_FAILURES: '3', AI_FIRST_ANSWER_MS: '300' } });
+    // The route step back (test/route-step-back.test.js) is off here: it would put the slow offer behind the quick one
+    // before the first-answer limit this file measures is ever reached.
+    h = await boot({ env: { AI_STUB_FALLBACK: 'false', AI_PROVIDER_RETRIES: '1', AI_PROVIDER_RETRY_DELAY_MS: '50', AI_BREAKER_FAILURES: '3', AI_FIRST_ANSWER_MS: '300', AI_STEP_BACK_PAUSE_MS: '0' } });
     for (const [key, up] of [['slowfree', slow], ['quick', fast]]) {
         const p = await request(h.base, 'POST', '/api/v1/providers', { tok: admin, body: { key, kind: 'http', auth_mode: 'none', base_url: up.url, capabilities: ['chat', 'generate', 'json'], timeout_ms: 2000 } });
         assert.strictEqual(p.status, 201, p.text);

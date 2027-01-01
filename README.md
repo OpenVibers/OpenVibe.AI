@@ -625,7 +625,20 @@ not kept on a slow model: an interactive run gives an offer whose median answer 
 (10 s) only that long, and does not retry a timeout, while another model can take the run
 (`test/slow-offer-first-answer.test.js`). A community machine an opted-in person waits on gets the same limit
 when the network can answer instead; its answer comes whole, so the limit bounds the answer
-(`test/community-first-answer.test.js`). A balance/auth circuit may probe the next real request after
+(`test/community-first-answer.test.js`). A candidate that is often too slow on a route steps back by itself:
+when half of its recent interactive attempts there (at least 4 in the last hour, the last 10 kept in memory per
+process) took 80 % of their limit or ran into it, a caller who waits gets the candidates that answer in time first,
+in their own order (free stays first among them), and the slow one after them. A call that may wait (background,
+batch) keeps it first with its longer limit. After `AI_STEP_BACK_PAUSE_MS` (10 min; 0 turns it off) one call at a
+time tries it in its own place again, as a half-open circuit does: an answer in time brings it back, a late one steps
+it back for another pause. The host's own models (`local`, `local2`) are never moved, and nothing is ever turned off;
+the run's answer and `explain` carry nothing new (`test/route-step-back.test.js`). The owner's costs
+(`GET /api/v1/admin/console/owner-inference`, `costs_24h` / `costs_7d`) count a timed-out or failed attempt as
+`stepped_in` when a later attempt of the same call answered (the same run, operation, route and prompt hash; another
+call of that run never answers for it), and as `failed` when nothing after it did (the caller got an error) or when the
+row cannot be tied to its call. `failures`, which the owner's page shows as "failed", is `failed`; `attempts_failed` is
+the two together. A stepped-back candidate that stood within the chain's three attempts in its own place is still
+asked when the ones ahead of it used them up. A balance/auth circuit may probe the next real request after
 `AI_BREAKER_EXHAUSTED_COOLDOWN_MS` (15 minutes) and closes on a success or when the provider's key
 changes. The catalogue reports `up`, `degraded` (over 5% of at least 10 requests in the last hour) or
 `down`, with `status_reason`, `status_since` and `status_class`. When nothing can serve, the run answers `ai.resting`; a fallback that answers is
