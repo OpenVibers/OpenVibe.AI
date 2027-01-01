@@ -9,12 +9,14 @@
 // events) charges once, gives the rest of the hold back and sends once; one whose retries run out ends as an error
 // charged what its answer cost, once, holding nothing and sending nothing; and a tick from another process that comes in
 // after a run's cost save failed, inside the settle that follows it, between a rolled-back attempt after its answer
-// and that attempt's retry, or right after the run's first settle failed (before its row is locked), still charges what
-// its answer cost, once.
+// and that attempt's retry, right after the run's first settle failed (before its row is locked), or once the run
+// knows its answer's cost but has not written it yet, still charges what its answer cost, once: an answer confirmed on
+// the run's row keeps its hold pending for its worker, until the timeout takes that worker for gone.
 const assert = require('node:assert/strict');
 const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
 const { CHARGE } = require('../server/search');
+const { LATE } = require('../server/search/late-read');
 const { createMonitors, STALE_MS } = require('../server/search/monitors');
 const { createFindFeeds } = require('../server/search/find-feeds');
 const { safeError } = require('../server/actions/items');
@@ -254,41 +256,60 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // the hold still reserved and before it settles it. That settle holds the run's row locked, so the tick (skipping
         // the row in PostgreSQL, waiting for it in PGlite) never settles the hold at $0 under it: $0.02, once.
         // both-writes-fail-before-lock: the first save and the first settle both fail, and the healthy tick (after the
-        // answer, in the same millisecond) runs to its end before the run locks its row: it finds a ref without a cost and
-        // gives the hold back at $0. The answer came before that cut-off, so the run charges its $0.02 on that usage row
-        // afterwards, once; a tick after the recovery finds the $0.02 settled. A tick before the answer (the same
-        // millisecond) is a cut-off the answer came after: that late answer charges nothing, whatever its writes did. Which
-        // came first is the database's order (a sequence both draw from), never a clock, so a skewed clock changes nothing.
+        // answer, in the same millisecond) runs to its end before the run locks its row: it finds the answer confirmed on
+        // the row but not priced, so it closes the run and keeps the hold for the run, which settles its $0.02 on it, once;
+        // a tick after the recovery finds the $0.02 settled. A tick before the answer (the same millisecond) closes a row
+        // no answer was confirmed on: that late answer charges nothing, whatever its writes did. Which came first is
+        // settled on the run's row (the confirm takes only a running row), never by a clock, so a skewed clock changes nothing.
         const ownerR = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPR';   // an owner of its own, below its monitor limit
-        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failOrder = false } = {}) => {
+        const costRace = async (name, { failSave = false, k = keys, beforeAnswer = false, duringResume = false, afterRecovery = false, skew = 0, failConfirm = false, afterCost = false, inLate = false, stall = false } = {}) => {
             const keyR = await keyFor(ownerR);
             const tickProc = boot();
-            let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false;
+            let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false, costKnown = false, stalled = null;
             // The other process's tick reads its own clock: the same millisecond as the answer (skew 0), or one that runs
             // behind it or ahead of it. What happened first is never read from a clock, so it charges the same either way.
             const tickThere = async () => { at += skew; try { await tickProc.tick(); } finally { at -= skew; } };
-            const cost = /^UPDATE search_monitor_runs SET hold = \? WHERE id = \? AND status = 'running'$/;
+            const cost = /^UPDATE search_monitor_runs SET hold = \? WHERE id = \? AND \(status = 'running' OR hold->>'answered_at' IS NOT NULL\)$/;
             // The tick after the save comes in before the next transaction the run starts outside one (its end).
             const raceDb = { tx: async (fn, o) => {
                 if (closing && !db.inTransaction()) { const c = closing; closing = null; await c; }
                 if (armed && !db.inTransaction()) { armed = false; ticked++; await tickThere(); }
                 return db.tx(fn, o);
             }, prepare: (sql) => {
-                const st = db.prepare(sql);
-                // failOrder: the run's draw of its answer's order fails (the tick's, inside its transaction, works).
-                if (failOrder && /nextval\('search_monitor_run_order'\)/.test(sql) && !db.inTransaction()) return { ...st, get: async () => { throw new Error('connection reset'); } };
+                const raw = db.prepare(sql);
+                // afterCost: the tick comes in once the run knows what its answer cost, before the next statement it sends
+                // (whatever that is: here the cost save; before this fix, the run's draw of its answer's place in a sequence),
+                // whether that statement then fails or not.
+                const priced = async () => { if (afterCost && costKnown && !ticked && !db.inTransaction()) { ticked++; await tickThere(); } };
+                const st = !afterCost ? raw : Object.fromEntries(['get', 'run', 'all'].map((m) => [m, async (...a) => { await priced(); return raw[m](...a); }]));
+                // failConfirm: the run's confirm of its answer on its row fails.
+                if (failConfirm && /^UPDATE search_monitor_runs SET hold = hold \|\| /.test(sql)) return { ...st, get: async () => { throw new Error('connection reset'); } };
                 if (!cost.test(sql)) return st;
                 return { ...st, run: async (...a) => {
+                    await priced();
                     const fails = saveFails > 0;
                     if (fails) saveFails--;
                     // After any save, the first failed one too (the tick then comes in before the recovery locks the row);
-                    // afterRecovery: only after a save that took, or one the locked recovery made.
-                    if (!beforeAnswer && !duringResume && (!afterRecovery || !fails || db.inTransaction())) armed = true;
+                    // afterRecovery: only after a save that took, or one the locked recovery made. One tick, never a second.
+                    if (!ticked && !beforeAnswer && !duringResume && !afterCost && !inLate && !stall && (!afterRecovery || !fails || db.inTransaction())) armed = true;
                     if (fails) throw new Error('connection reset');
                     return st.run(...a);
                 } };
             } };
-            const slow = { search: async () => { at += STALE_MS + 5000; if (beforeAnswer) { ticked++; await tickThere(); } return answer(0.02); } };
+            // The answer: its cost read (costKnown) once the run has waited for its late work. inLate: the tick comes in while
+            // the run waits for that (its answer there, its cost not known yet). stall: that wait outlasts the timeout, so
+            // the tick takes the run's worker for gone; stalled is what the key held right after that tick.
+            const paid = () => {
+                const a = Object.defineProperty({ results: [{ title: 'Lanterns', url: 'https://example.org/lanterns' }] }, CHARGE, { get: () => { costKnown = true; return 0.02; } });
+                if (inLate || stall) Object.defineProperty(a, LATE, { value: { then: (y, n) => (async () => {
+                    if (stall) at += STALE_MS + 1000;
+                    ticked++;
+                    await tickThere();
+                    if (stall) stalled = await monthOf(keyR.id);
+                })().then(y, n) } });
+                return a;
+            };
+            const slow = { search: async () => { at += STALE_MS + 5000; if (beforeAnswer) { ticked++; await tickThere(); } return paid(); } };
             // Inside the run's first resume, once it has read the hold reserved: the tick, run to its end (from outside a
             // transaction the run holds it waits for it, so it finishes before the run's end starts), then the handle.
             const kr = duringResume ? { ...k, resume: async (ref) => {
@@ -310,7 +331,7 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             assert.equal(ticked, 1, `${name}: the other process's tick ran`);
             await boot().tick();
             const row = await runOf(run.id);
-            return { row: [row.status, row.error, Number(row.cost_usd), row.hold], money: await monthOf(keyR.id), events: sent.length - before };
+            return { row: [row.status, row.error, Number(row.cost_usd), row.hold], money: await monthOf(keyR.id), events: sent.length - before, stalled };
         };
         for (const [name, opts, spent] of [
             ['Unsaved-cost race lanterns', { failSave: true }, 0.02],
@@ -324,10 +345,21 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             // before the answer: still a late answer, never charged.
             ['Both-writes-fail slow-clock lanterns', { failSave: true, skew: -1000 }, 0.02],
             ['Both-writes-fail fast-clock pre-answer lanterns', { failSave: true, beforeAnswer: true, skew: 1000 }, 0],
-            // An answer whose place in that order could not be drawn is never charged as coming first.
-            ['Both-writes-fail unordered lanterns', { failSave: true, failOrder: true }, 0],
+            // An answer whose confirm on its row failed is never charged as coming first.
+            ['Both-writes-fail unconfirmed lanterns', { failSave: true, failConfirm: true }, 0],
+            // tick-while-order-pending (review of c40b55e6): the tick comes in once the run knows its answer's cost, before any statement it
+            // sends after that (both writes after it then failing, or working); or while the run waits to learn that cost.
+            // The answer came first, and its confirm on the row says so: the tick closes the run but keeps its hold for
+            // the live worker to settle, so $0.02, once, nothing held, nothing sent.
+            ['Both-writes-fail priced-unsent lanterns', { failSave: true, afterCost: true }, 0.02],
+            ['Priced-unsent lanterns', { afterCost: true }, 0.02],
+            ['Unpriced lanterns', { inLate: true }, 0.02],
+            // A worker that takes longer than the timeout to price its answer is taken for gone: the tick gives the hold back
+            // at no charge (the key holds nothing meanwhile), and the worker, alive after all, charges its $0.02 once.
+            ['Stalled lanterns', { stall: true }, 0.02],
         ]) {
             const r = await costRace(name, opts);
+            if (opts.stall) assert.deepEqual(r.stalled, { spent: 0, reserved: 0 }, `${name}: a worker gone past the timeout holds nothing`);
             assert.ok(near(r.money.spent, spent) && near(r.money.reserved, 0), `${name}: $${spent} once, nothing held: ${JSON.stringify(r.money)}`);
             // PostgreSQL's tick skips a row the run holds locked, so there the run's own end may take it (ok, one event).
             if (opts.duringResume && db.store !== 'pglite' && r.row[0] === 'ok') {
@@ -367,7 +399,7 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // transaction of the run (the one that would lock its row) settles the hold at $0.02, never at 0: once, no hold, no
         // event. Rolled back and retried, the same; a tick before the answer still gives it all back.
         {
-            const lockRun = /^SELECT status(, cost_usd)? FROM search_monitor_runs WHERE id = \? FOR UPDATE$/;
+            const lockRun = /^SELECT status(, cost_usd)?(, hold)? FROM search_monitor_runs WHERE id = \? FOR UPDATE$/;
             const serialization = () => Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' });
             const ownerT = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPT';   // an owner of its own: the first one is near its monitor limit
             const between = async (name, when, firstFails = false) => {
