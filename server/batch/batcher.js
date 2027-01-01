@@ -441,6 +441,22 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
             await db.prepare(`UPDATE provider_batches SET status = 'failed', item_count = 0, error_code = 'batch.nothing_to_send', finished_at = ?, updated_at = ? WHERE id = ?`).run(iso(), iso(), jobId);
             return null;
         }
+        // A run the person's yes pays is sent only while that yes is still there, read now: one taken back while it
+        // waited leaves the batch and ends uncharged (endWithdrawn). One whose yes cannot be read is not sent now; it
+        // goes back to the queue and is asked again on the next pass.
+        for (const i of items.slice()) {
+            let gone;
+            try { gone = await withdrawn(i); }
+            catch (err) { gone = null; log.warn(`[batch] ${i.id}: the yes of the person who pays it was not read (${String((err && err.message) || err)}); not sent now`); }
+            if (gone === false) continue;
+            items.splice(items.indexOf(i), 1);
+            await db.prepare(`UPDATE batch_queue SET job_id = NULL, updated_at = ? WHERE id = ? AND job_id = ? AND status = 'queued'`).run(iso(), i.id, jobId);
+            if (gone) await endWithdrawn(i);
+        }
+        if (!items.length) {
+            await db.prepare(`UPDATE provider_batches SET status = 'failed', item_count = 0, error_code = 'batch.nothing_to_send', finished_at = ?, updated_at = ? WHERE id = ?`).run(iso(), iso(), jobId);
+            return null;
+        }
         if (items.length !== candidates.length) await db.prepare('UPDATE provider_batches SET item_count = ? WHERE id = ?').run(items.length, jobId);
         const payload = items.map((i) => ({ customId: i.id, body: JSON.parse(i.request_body || '{}') }));
         let submitted;
@@ -884,6 +900,12 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         const renew = keepClaim('batch_queue', item.id, "status = 'settling'");
         try {
             const plan = item.plan ? JSON.parse(item.plan) : {};
+            // A run the person's yes pays whose yes was taken back while it waited is never re-routed: it ends uncharged.
+            // A yes that cannot be read here is read again by the run itself before it starts (runs.js), which fails it.
+            if (await withdrawn(item).catch(() => false)) {
+                await failWithdrawn(item, plan);
+                return true;
+            }
             if (plan.runLevel && item.run_id) {
                 const row = await db.prepare('SELECT options FROM runs WHERE id = ?').get(item.run_id).catch(() => null);
                 const opts = row && row.options ? (JSON.parse(row.options) || {}) : {};
@@ -901,6 +923,35 @@ function createBatcher({ db, runs, registry, credits = null, config = {}, clock 
         }
         await writeBack(item);
         return true;
+    }
+
+    /** Whether the item's run is one the person's yes pays and that yes is gone now (runs.js reads it). A failed read throws. */
+    async function withdrawn(item) {
+        if (!item || !item.run_id || typeof runs.consentWithdrawn !== 'function') return false;
+        return runs.consentWithdrawn(item.run_id);
+    }
+
+    /** A waiting item taken out of the send (submitGroup) because the yes that pays it is gone: it ends here, once. */
+    async function endWithdrawn(item) {
+        const claimed = await db.prepare(`UPDATE batch_queue SET status = 'settling', claimed_by = ?, claimed_until = ?, updated_at = ? WHERE id = ? AND status = 'queued' AND job_id IS NULL RETURNING id`)
+            .get(who, claimUntil(), iso(), item.id).catch(() => null);
+        if (!claimed) return false;
+        const renew = keepClaim('batch_queue', item.id, "status = 'settling'");
+        try { await failWithdrawn(item, item.plan ? JSON.parse(item.plan) : {}); }
+        finally { renew.stop(); }
+        return true;
+    }
+
+    /**
+     * The item's run fails with ai.spend_not_allowed on the ordinary failure path (nothing was asked of a provider, so its
+     * hold on the person's caps goes back at nothing), and the claimed item says why. Its customer item is written too.
+     */
+    async function failWithdrawn(item, plan) {
+        const err = { code: 'ai.spend_not_allowed', detail: 'They no longer let this service spend their Vibes. They can say yes again at openvibe.exchange/privacy/spending.' };
+        await runs.completeBatch(item.run_id, { ok: false, error: err }, { plan });
+        await db.prepare(`UPDATE batch_queue SET status = 'failed', error_code = ?, error_detail = ?, claimed_by = NULL, claimed_until = NULL, updated_at = ?
+            WHERE id = ? AND claimed_by = ? AND status = 'settling'`).run(err.code, err.detail, iso(), item.id, who);
+        await writeBack(item);
     }
 
     /** The items whose deadline passed before the provider ever took them. */

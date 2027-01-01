@@ -713,6 +713,136 @@ t.test('a batch run their yes pays, cancelled before it was sent, gives its hold
     } finally { await h.stop(); await stub.close(); await billing.close(); }
 });
 
+// AI#1300 review: the yes is read again right before a queued run starts, but not for a run waiting in the provider's batch
+// queue. (A) Its deadline passes after the person took their yes back: the re-route asked a provider on the ordinary path
+// and held and charged their Balance. (B) Its group is sent after the yes was taken back: the provider was given the work,
+// and its answer was charged to them. Both now stop the run uncharged, and the other runs of the group still go.
+async function consentBatchBoot(stub, billing, label) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ov-batch-run-consent-${label}-`));
+    return bootWith(stub, { dir, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' } });
+}
+const consentRun = (h, person, tok, options = {}) => request(h.base, 'POST', '/api/v1/runs', { tok, body: {
+    workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: person }, pay: 'person',
+    options: { latency: 'batch', cache: false, ...options } } });
+const jtiOfTok = (tok) => JSON.parse(Buffer.from(tok.split('.')[1], 'base64url').toString()).jti;
+const realHolds = (billing) => [...billing.state.holds.keys()].filter((k) => !String(k).includes(':probe:')).length;
+
+t.test('a batch run their yes pays, re-routed after they took the yes back, never asks a provider and is not charged', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await consentBatchBoot(stub, billing, 'withdrawn-reroute');
+    try {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        const tok = token('live', ALL);
+        const res = await consentRun(h, PERSON, tok, { deadline_hours: 1 });
+        assert.strictEqual(res.status, 202, res.text.slice(0, 300));
+        const id = res.body.run.id;
+        const holdsBefore = realHolds(billing);
+        await h.spendConsents.remove(PERSON, 'live');
+        await h.db.prepare('UPDATE batch_queue SET deadline_at = ? WHERE run_id = ?').run(new Date(Date.now() - 1000).toISOString(), id);
+        await h.batcher.submitOnce();
+        const run = await h.db.prepare('SELECT status, error_code FROM runs WHERE id = ?').get(id);
+        assert.deepStrictEqual({ status: run.status, code: run.error_code }, { status: 'failed', code: 'ai.spend_not_allowed' }, 'the re-routed run stops');
+        const item = await h.db.prepare('SELECT status, error_code FROM batch_queue WHERE run_id = ?').get(id);
+        assert.deepStrictEqual({ status: item.status, code: item.error_code }, { status: 'failed', code: 'ai.spend_not_allowed' }, 'its queue row says why, not that it re-routed');
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/chat/completions').length, 0, 'no provider is asked on the ordinary path');
+        assert.strictEqual(stub.state.batches.size, 0, 'nor in a batch');
+        assert.strictEqual(realHolds(billing), holdsBefore, 'their Balance is never held for it');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, 'its hold on the cap goes back');
+        assert.strictEqual(await h.spendConsents.taskSpent(jtiOfTok(tok), PERSON), 0n, 'the task counts nothing');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+t.test('a batch run their yes pays is not sent to the provider once they took the yes back; the rest of its group still is', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await consentBatchBoot(stub, billing, 'withdrawn-send');
+    try {
+        const GONE = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D2';
+        const STAYS = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D3';
+        await h.spendConsents.put(GONE, 'live', { task_cap_vibes: 100 });
+        await h.spendConsents.put(STAYS, 'live', { task_cap_vibes: 100 });
+        const goneTok = token('live', ALL);
+        const a = await consentRun(h, GONE, goneTok);
+        const b = await consentRun(h, STAYS, token('live', ALL));
+        assert.strictEqual(a.status, 202, a.text.slice(0, 300));
+        assert.strictEqual(b.status, 202, b.text.slice(0, 300));
+        const holdsBefore = realHolds(billing);
+        await h.spendConsents.remove(GONE, 'live');
+        await ageGroup(h);
+        const sent = await h.batcher.submitOnce();
+        assert.strictEqual(realHolds(billing), holdsBefore, 'their Balance is never held for it');
+        assert.strictEqual(sent.sent, 1, JSON.stringify(sent));
+        const file = stub.state.files.get(stub.state.batches.values().next().value.input_file_id) || '';
+        const lines = file.split('\n').filter(Boolean).map((l) => JSON.parse(l).custom_id);
+        const itemOf = async (runId) => h.db.prepare('SELECT id, status, error_code FROM batch_queue WHERE run_id = ?').get(runId);
+        assert.deepStrictEqual(lines, [(await itemOf(b.body.run.id)).id], 'only the run whose yes is still there is sent');
+        const run = await h.db.prepare('SELECT status, error_code FROM runs WHERE id = ?').get(a.body.run.id);
+        assert.deepStrictEqual({ status: run.status, code: run.error_code }, { status: 'failed', code: 'ai.spend_not_allowed' }, 'the run whose yes was taken back stops');
+        const item = await itemOf(a.body.run.id);
+        assert.deepStrictEqual({ status: item.status, code: item.error_code }, { status: 'failed', code: 'ai.spend_not_allowed' }, 'its queue row says why');
+        assert.ok(!h.runs.deferred.has(a.body.run.id) && !h.runs.inflight.has(a.body.run.id), 'nothing waits on it');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(a.body.run.id)).n), 0, 'its hold on the cap goes back');
+        assert.strictEqual(await h.spendConsents.taskSpent(jtiOfTok(goneTok), GONE), 0n, 'the task counts nothing');
+        // A later pass never sends it either.
+        await ageGroup(h);
+        await h.batcher.submitOnce();
+        assert.strictEqual(stub.state.batches.size, 1, 'it is never sent later');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+
+// The run itself reads the yes again when a re-route reaches it (the batcher's read and the run's start are apart, and a
+// restart finishes it from the row): a yes taken back by then stops it before any provider or Balance.
+t.test('a re-route that reaches a batch run their yes pays after they took the yes back stops it uncharged', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await consentBatchBoot(stub, billing, 'withdrawn-reroute-run');
+    try {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D4';
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        const tok = token('live', ALL);
+        const res = await consentRun(h, PERSON, tok);
+        assert.strictEqual(res.status, 202, res.text.slice(0, 300));
+        const id = res.body.run.id;
+        const plan = JSON.parse((await h.db.prepare('SELECT plan FROM batch_queue WHERE run_id = ?').get(id)).plan);
+        const holdsBefore = realHolds(billing);
+        await h.spendConsents.remove(PERSON, 'live');
+        await h.runs.completeBatch(id, { reroute: true }, { plan });
+        const run = await h.db.prepare('SELECT status, error_code FROM runs WHERE id = ?').get(id);
+        assert.deepStrictEqual({ status: run.status, code: run.error_code }, { status: 'failed', code: 'ai.spend_not_allowed' });
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/chat/completions').length, 0, 'no provider is asked');
+        assert.strictEqual(realHolds(billing), holdsBefore, 'their Balance is never held for it');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, 'its hold on the cap goes back');
+    } finally { await h.stop(); await stub.close(); await billing.close(); }
+});
+
+// A yes that cannot be read is never taken for one: the run is not sent on that pass, waits in the queue, and is sent once
+// the yes is read again.
+t.test('a batch run whose payer\'s yes cannot be read is not sent on that pass, and is sent once it can be', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await consentBatchBoot(stub, billing, 'unread-send');
+    const real = h.runs.consentWithdrawn;
+    try {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D5';
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        const res = await consentRun(h, PERSON, token('live', ALL));
+        assert.strictEqual(res.status, 202, res.text.slice(0, 300));
+        h.runs.consentWithdrawn = async () => { throw new Error('the database is not answering'); };
+        await ageGroup(h);
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 0);
+        assert.strictEqual(stub.state.batches.size, 0, 'nothing is sent while the yes cannot be read');
+        const item = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
+        assert.deepStrictEqual({ status: item.status, job: item.job_id }, { status: 'queued', job: null }, 'it waits in the queue');
+        assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(res.body.run.id)).status, 'queued');
+        h.runs.consentWithdrawn = real;
+        assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'the next pass sends it');
+    } finally { h.runs.consentWithdrawn = real; await h.stop(); await stub.close(); await billing.close(); }
+});
+
 // AI#960 review of 9c579e99, point 5: the queue-time Balance check of a batch run their yes pays held nobody's Balance (the
 // service asked), so a person who could not pay was queued and the provider given the work anyway. It holds theirs now.
 t.test('a batch run their yes pays probes the person\'s Balance when queued, and one they cannot cover is refused before the provider', async () => {
