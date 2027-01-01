@@ -40,6 +40,9 @@ const CUT_OFF = 'the service restarted while this run was going; the next run se
 const ID = /^mon_[0-9A-HJKMNP-TV-Z]{26}$/;
 const iso = (ms) => new Date(ms).toISOString();
 const usd = (n) => Math.round(Number(n || 0) * 1e6) / 1e6;
+// The order an answer and a cut-off close are put in (migrations/0142): one sequence every process draws from, so which
+// came first never rests on a clock (two in the same millisecond, or two hosts' clocks, cannot say).
+const NEXT_ORDER = "SELECT nextval('search_monitor_run_order') AS n";
 const everyOf = (s) => Object.keys(EVERY).find((k) => EVERY[k] === s) || `${Math.round(s / 3600)}h`;
 
 /** The search a monitor runs, checked as /v1/search checks it (never a stream, never a fixed id). */
@@ -174,7 +177,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         const started = now();
         await db.prepare("INSERT INTO search_monitor_runs (id, monitor_id, started_at, status) VALUES (?, ?, ?, 'running')").run(runId, m.id, iso(started));
         const body = { ...(typeof m.search === 'string' ? JSON.parse(m.search) : m.search), cache: false };
-        let hold = null, cost = 0, out = null, failed = null, answeredAt = null;
+        let hold = null, cost = 0, out = null, failed = null, answered = false;
         try {
             if (m.key_id && keys) {
                 const key = await db.prepare('SELECT * FROM exchange_api_keys WHERE id = ?').get(m.key_id);
@@ -195,23 +198,29 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 }
             } else body.free_only = true;
             out = await search.search('web', body, { subject: m.owner_subject, ...(hold ? { budget: hold.amount } : {}) });
-            answeredAt = now();
+            answered = true;
             cost = await settledCharge(out, CHARGE);
         } catch (err) {
             failed = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
-            if (err && err[CHARGE] != null) { answeredAt = now(); cost = await settledCharge(err, CHARGE); }
+            if (err && err[CHARGE] != null) { answered = true; cost = await settledCharge(err, CHARGE); }
         }
+        // Where the answer stands in the order shared with the close (NEXT_ORDER): drawn once it has come, before any write
+        // after it, so it is above the number of every close that took the row before the answer and below that of every
+        // close after it. A draw that fails leaves no number, and an answer without one is never charged as coming first.
+        const answeredOrder = hold && cost > 0 && answered
+            ? await db.prepare(NEXT_ORDER).get().then((r) => (r && r.n != null ? BigInt(r.n) : null), (e) => { log.warn(`[monitors] order ${m.id} after its answer: ${e && e.message}`); return null; })
+            : null;
         // A tick that closed this run while both writes after its answer failed (the cost saved on the ref, and the
         // settle) found a ref without a cost and gave the hold back at no charge, as a cut-off (its usage row says so).
-        // When the answer came before that close (the close's time after the answer's, both this host's clock), it was
+        // When the answer came before that close (its number below the one the close drew when it took the row), it was
         // paid work for a run still going: it is charged now on that usage row, by its id, once, and the closed run says
-        // what it cost. An answer that came with the close or after it is a late answer to a closed run: never charged.
+        // what it cost. An answer after the close, or one whose order is not known, is a late answer: never charged.
         const chargeCutOff = (still) => {
-            if (!hold || !(cost > 0) || answeredAt == null || !still || still.status === 'running') return null;
+            if (!hold || !(cost > 0) || answeredOrder == null || !still || still.status === 'running') return null;
             return db.tx(async () => {
-                const row = await db.prepare('SELECT finished_at FROM search_monitor_runs WHERE id = ?').get(runId);
-                const closedAt = row && row.finished_at ? Date.parse(row.finished_at) : NaN;
-                if (!(Number.isFinite(closedAt) && answeredAt < closedAt)) return null;
+                const row = await db.prepare('SELECT closed_order FROM search_monitor_runs WHERE id = ?').get(runId);
+                const closedOrder = row && row.closed_order != null ? BigInt(row.closed_order) : null;
+                if (!(closedOrder != null && answeredOrder < closedOrder)) return null;
                 const took = await keys.cutOffCharge(hold.ref, { cost_usd: cost });
                 if (took == null) return null;
                 await db.prepare('UPDATE search_monitor_runs SET cost_usd = ? WHERE id = ?').run(usd(took), runId);
@@ -399,6 +408,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             const running = cur.status === 'running';
             const ref = parse(cur.hold);
             if (!running && !ref) return;
+            // Its place in the order shared with an answer (NEXT_ORDER), taken with the row: an answer drawn after this is late.
+            const order = running ? (await db.prepare(NEXT_ORDER).get()).n : null;
             let charged = null;
             if (ref) {
                 if (!keys) throw new Error('no Exchange keys here');
@@ -416,8 +427,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 await db.prepare('UPDATE search_monitor_runs SET hold = NULL, cost_usd = COALESCE(?::double precision, cost_usd) WHERE id = ?').run(charged, x.id);
                 return;
             }
-            await db.prepare("UPDATE search_monitor_runs SET status = 'error', error = ?, cost_usd = ?, hold = NULL, finished_at = ? WHERE id = ?")
-                .run(CUT_OFF, charged || 0, iso(now()), x.id);
+            await db.prepare("UPDATE search_monitor_runs SET status = 'error', error = ?, cost_usd = ?, hold = NULL, finished_at = ?, closed_order = ? WHERE id = ?")
+                .run(CUT_OFF, charged || 0, iso(now()), String(order), x.id);
             const at = new Date(cur.started_at).toISOString();
             await db.prepare(`UPDATE search_monitors SET runs = runs + 1, updated_at = ?,
                 last_error = CASE WHEN last_run_at IS NULL OR last_run_at <= ?::timestamptz THEN ? ELSE last_error END,
