@@ -118,6 +118,22 @@ function datedLimit(circuit) {
     return failureClass === 'balance' && limitUntil({ message: String(circuit.last_error || '') }) != null;
 }
 
+// A refusal that names this request's size (OpenRouter: "requires more credits, or fewer max_tokens … can only afford
+// 2000"): the account still pays for a smaller or cheaper call, so it stays that offer's own pause.
+const PER_REQUEST_RE = /fewer\s+max_tokens|can\s+only\s+afford/i;
+
+/**
+ * Whether a circuit is open because the provider refused the account, not the model: a usage limit with its date
+ * (datedLimit), or a plain out-of-credit answer (DeepSeek's 402 "Insufficient Balance", no date). Either stops the key,
+ * so it holds for every model of the provider (server/providers/index.js skipReason, the catalog and Setup read it).
+ */
+function accountLimit(circuit) {
+    if (!circuit || circuit.state === 'closed') return false;
+    const failureClass = circuit.failure_class || (circuit.exhausted_at ? 'balance' : null);
+    if (failureClass !== 'balance') return false;
+    return datedLimit(circuit) || !PER_REQUEST_RE.test(String(circuit.last_error || ''));
+}
+
 /** A moment in plain words: "2027-01-01 00:00 UTC". */
 const whenOf = (ms) => `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
@@ -165,4 +181,4 @@ function offerStatus({ circuit = null, measured = null, now = Date.now() } = {})
     return { status: 'up', status_reason: null, status_since: null, status_class: null };
 }
 
-module.exports = { CLASSES, classifyFailure, detailOf, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, whenOf, iso };
+module.exports = { CLASSES, classifyFailure, detailOf, reasonForClass, circuitStatus, offerStatus, pausedUntil, datedLimit, accountLimit, whenOf, iso };
