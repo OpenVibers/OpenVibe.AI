@@ -268,7 +268,27 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             let saveFails = failSave ? 2 : 0, armed = false, ticked = 0, closing = null, resumed = false, costKnown = false, stalled = null, removed = null;
             // remove: right after the tick, the other process deletes the monitor (the run's row goes with it), before the
             // run learns what its answer cost.
-            const removeThere = async () => { if (remove) removed = await tickProc.remove(ownerR, monR.id).catch((e) => ({ refused: e.message })); };
+            // remove 'mid' (delete-during-marker, PostgreSQL: PGlite's one connection never lets two transactions
+            // interleave): that delete stops inside its transaction right after it read the monitor's open runs (the closed
+            // run holds nothing, so it is not among them) and goes on only once the run comes to keep its charge owed: the
+            // moment it locks the monitor to do so, or, with no such lock, once it has written that charge on the run.
+            let reopen = () => {}, removing = null;
+            const gate = new Promise((y) => { reopen = y; });
+            const openRuns = /^SELECT id, hold FROM search_monitor_runs WHERE monitor_id = \? AND \(status = 'running' OR hold IS NOT NULL\) FOR UPDATE$/;
+            const removeThere = async () => {
+                if (!remove) return;
+                if (remove !== 'mid') { removed = await tickProc.remove(ownerR, monR.id).catch((e) => ({ refused: e.message })); return; }
+                let paused = () => {};
+                const there = new Promise((y) => { paused = y; });
+                const gated = { tx: (fn, o) => db.tx(fn, o), prepare: (sql) => {
+                    const st = db.prepare(sql);
+                    return openRuns.test(sql) ? { ...st, all: async (...a) => { const rows = await st.all(...a); paused(); await gate; return rows; } } : st;
+                } };
+                const remover = createMonitors({ db: gated, search: quick, keys, webhooks, now: clock, log: quiet, CHARGE });
+                removing = remover.remove(ownerR, monR.id).then((x) => { removed = x; }, (e) => { removed = { refused: e.message }; });
+                await there;
+            };
+            const parentLock = /^SELECT id FROM search_monitors WHERE id = \? FOR KEY SHARE$/;
             // The other process's tick reads its own clock: the same millisecond as the answer (skew 0), or one that runs
             // behind it or ahead of it. What happened first is never read from a clock, so it charges the same either way.
             const tickThere = async () => { at += skew; try { await tickProc.tick(); } finally { at -= skew; } };
@@ -296,10 +316,13 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                 const st = !afterCost ? raw : Object.fromEntries(['get', 'run', 'all'].map((m) => [m, async (...a) => { await priced(); return raw[m](...a); }]));
                 // failConfirm: the run's confirm of its answer on its row fails.
                 if (failConfirm && /^UPDATE search_monitor_runs SET hold = hold \|\| /.test(sql)) return { ...st, get: async () => { throw new Error('connection reset'); } };
+                if (parentLock.test(sql)) return { ...st, get: async (...a) => { reopen(); return st.get(...a); } };
                 if (markerWrite.test(sql)) return { ...st, run: async (...a) => {
                     markerTries++;
                     if (markerFails > 0) { markerFails--; throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' }); }
-                    return st.run(...a);
+                    const done = await st.run(...a);
+                    reopen();
+                    return done;
                 } };
                 if (chargeWrite.test(sql)) return { ...st, run: async (...a) => {
                     if (chargeFails > 0) { chargeFails--; throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' }); }
@@ -348,6 +371,8 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             const monR = await proc.create(ownerR, { ...body, name }, { keyId: keyR.id });
             const before = sent.length;
             const run = await proc.runNow(ownerR, monR.id).catch((e) => ({ threw: e.message }));
+            reopen();
+            await removing;
             await closing;
             assert.equal(run.threw, undefined, run.threw);
             assert.equal(ticked, 1, `${name}: the other process's tick ran`);
@@ -401,6 +426,11 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
             ['Stalled deleted charge-never-written lanterns', { stall: true, remove: true, failCharge: Infinity }, 0.02],
             ['Deleted pre-answer lanterns', { beforeAnswer: true, remove: true }, 0],
             ['Deleted pre-answer charge-never-written lanterns', { beforeAnswer: true, remove: true, failCharge: Infinity }, 0],
+            // delete-during-marker (review of 41727be3): that delete has read the monitor's runs (the cut-off one holding
+            // nothing) when the run, its charge never written, comes to keep it owed. The delete finishes first and the
+            // charge is kept outside the deleted row: $0.02, once, nothing held, nothing sent. (It was written on the run's
+            // row, which the delete then took away with it: $0.)
+            ...(db.store === 'pglite' ? [] : [['Stalled mid-delete charge-never-written lanterns', { stall: true, remove: 'mid', failCharge: Infinity }, 0.02]]),
         ]) {
             const r = await costRace(name, opts);
             assert.deepEqual(r.reported, [], `${name}: nothing reported lost`);

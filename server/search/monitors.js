@@ -156,7 +156,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         // back first (every page of them), as its ref goes with the row.
         if ((await closeCutOff({ before: bootAt, monitorId: r.id })).kept) throw busy();
         // The delete itself refuses while any run still keeps a ref (one going now, or one started after the pass above):
-        // the monitor and its runs' rows are locked first, so a hold cannot be linked to a run between the check and the delete.
+        // the monitor and its runs' rows are locked first, so a hold cannot be linked to a run between the check and the delete,
+        // and a charge owed on a closed run (runIt's keepCutOff, which locks the monitor first too) is never written on one.
         const removed = await db.tx(async () => {
             await db.prepare('SELECT id FROM search_monitors WHERE id = ? FOR UPDATE').get(r.id);
             const open = await db.prepare("SELECT id, hold FROM search_monitor_runs WHERE monitor_id = ? AND (status = 'running' OR hold IS NOT NULL) FOR UPDATE").all(r.id);
@@ -272,11 +273,17 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
         // one that never commits is reported as an error (that charge is then lost, and the log says which) and gives false.
         // A run whose row is gone (its monitor deleted after the cut-off) keeps the charge outside it, in
         // search_monitor_owed, which the delete does not reach; the tick charges it there the same way.
+        // The monitor's row is locked first (FOR KEY SHARE: what a delete takes conflicts with it, an ordinary update does
+        // not), as remove() locks it before it reads its runs: a delete that has read them already (this closed run held
+        // nothing then, so it did not lock it) finishes before this looks, and the row is then gone, so the charge goes
+        // outside it; one that comes after this commits reads the marker and refuses. A marker is never written on a row
+        // a delete then takes away with it.
         const keepCutOff = async () => {
             if (!hold || !(cost > 0) || confirmed !== 'won') return true;
             const marker = JSON.stringify({ ...refNow(), cost_usd: usd(cost), cut_off_owed: true });
             return db.tx(async () => {
-                const row = await db.prepare('SELECT id FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
+                const parent = await db.prepare('SELECT id FROM search_monitors WHERE id = ? FOR KEY SHARE').get(m.id);
+                const row = parent && await db.prepare('SELECT id FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
                 if (row) return db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status <> 'running' AND hold IS NULL").run(marker, runId);
                 if (hold.ref.free) return null;   // a free hold is never charged
                 return db.prepare('INSERT INTO search_monitor_owed (usage_id, key_id, cost_usd, monitor_id, run_id, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (usage_id) DO NOTHING')
