@@ -200,6 +200,10 @@ const PAGES = {
         ['Sonic Boots 3 / Sonic Boots 2 ¥: 12,000', true], ['Sonic Boots 3 / Sonic Boots 2 USD: $120', true],
         ['Sonic Boots 3 / Sonic Boots JPY: 2000', false], ['Sonic Boots 3 / Sonic Boots 2,000 JPY: tax included', false],
         ['Sonic Boots 3 / Sonic Boots 2 ¥2,000', true], ['Sonic Boots 3 / Sonic Boots ¥2,000', false],
+        // a space before the colon labels the amount as well
+        ['Sonic Boots 3 / Sonic Boots 2 JPY : 12000', true], ['Sonic Boots 3 / Sonic Boots 2 (JPY) : 12000', true],
+        ['Sonic Boots 3 / Sonic Boots 2 ¥ : 12,000', true], ['Sonic Boots 3 / Sonic Boots 2 JPY  ：  12000', true],
+        ['Sonic Boots 3 / Sonic Boots JPY : 2000', false], ['Sonic Boots 3 / Sonic Boots 2,000 JPY : tax included', false],
     ]) {
         assert.equal(found('Sonic Boots 2', text), want, `model-before-price-label: ${text}`);
         assert.equal(namedBy('Sonic Boots 2', '', text), want, `model-before-price-label: the link given, ${text}`);
