@@ -6,7 +6,8 @@
 // run for the next round; and deleting the monitor gives the hold back first. A hold and its ref commit together; a settle
 // that fails keeps the ref and the run's cost for the tick; a tick and a run's end never both end it; a delete reads every
 // page of held runs and refuses while any hold is left; an end the database retries (after its settle, after a feed's
-// events) charges once, gives the rest of the hold back and sends once.
+// events) charges once, gives the rest of the hold back and sends once; one whose retries run out ends as an error
+// charged what its answer cost, once, holding nothing and sending nothing.
 const assert = require('node:assert/strict');
 const { testDb } = require('./db');
 const { createKeys } = require('../server/platform/keys');
@@ -242,8 +243,8 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         // serialization failure (40001) once, at the insert that marks what it found seen. The whole end rolls back (the
         // settle with it) and runs again: the second attempt settles again from the ref, so the key is charged $0.02 once and
         // nothing stays held, and the run is kept, sent and counted once. Without the failure the totals are the same.
-        const failOnce = (pattern) => {
-            let left = 1;
+        const failOnce = (pattern, times = 1) => {
+            let left = times;
             const fail = () => { if (left > 0) { left--; throw Object.assign(new Error('could not serialize access due to concurrent update'), { code: '40001' }); } };
             return { left: () => left, db: { tx: (fn, o) => db.tx(fn, o), prepare: (sql) => {
                 const st = db.prepare(sql);
@@ -251,9 +252,9 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
                 return { get: async (...a) => { fail(); return st.get(...a); }, all: (...a) => st.all(...a), run: async (...a) => { fail(); return st.run(...a); } };
             } } };
         };
-        const retried = async (name, pattern) => {
+        const retried = async (name, pattern, times = 1) => {
             const k = await keyFor(owner);
-            const f = pattern ? failOnce(pattern) : null;
+            const f = pattern ? failOnce(pattern, times) : null;
             const proc = createMonitors({ db: f ? f.db : db, search: pays, keys, webhooks, now: clock, log: quiet, CHARGE });
             const monR = await proc.create(owner, { ...body, name }, { keyId: k.id });
             const before = sent.length;
@@ -274,6 +275,55 @@ const answer = (cost) => Object.defineProperty({ results: [{ title: 'Lanterns', 
         assert.ok(near(plain.money.spent, 0.02) && near(plain.money.reserved, 0));
         assert.deepEqual({ ...again, money: null }, { ...plain, money: null }, 'the same as a run whose end never retried');
         ok('an end the database retries after its settle charges once and gives the rest of the hold back');
+
+        // settle-after-retry-limit: the seen insert fails (40001) once, twice, then on every attempt after the $0.02 answer.
+        // Once or twice the end commits on a later attempt: the same as an end never retried. On every attempt the retries
+        // run out: the run still says what it cost, the key is charged $0.02 once and holds nothing, nothing is kept or
+        // sent, and the tick past the timeout charges nothing more.
+        const twice = await retried('Twice-retried lanterns', /INSERT INTO search_monitor_seen/, 2);
+        assert.deepEqual({ ...twice, money: null }, { ...plain, money: null }, 'two failures: the same as an end never retried');
+        assert.ok(near(twice.money.spent, 0.02) && near(twice.money.reserved, 0), JSON.stringify(twice.money));
+        {
+            const k = await keyFor(owner);
+            const f = failOnce(/INSERT INTO search_monitor_seen/, Infinity);
+            const proc = createMonitors({ db: f.db, search: pays, keys, webhooks, now: clock, log: quiet, CHARGE });
+            const monX = await proc.create(owner, { ...body, name: 'Exhausted lanterns' }, { keyId: k.id });
+            const before = sent.length;
+            const run = await proc.runNow(owner, monX.id).catch((e) => ({ threw: e.message }));
+            assert.equal(run.threw, undefined, `an end the database never lets commit does not throw: ${run.threw}`);
+            assert.deepEqual([run.status, run.cost_usd], ['error', 0.02], JSON.stringify(run));
+            assert.match(run.error, /end could not be written/);
+            const mid = await monthOf(k.id);
+            assert.ok(near(mid.spent, 0.02) && near(mid.reserved, 0), `the answer's $0.02 is charged, the rest given back: ${JSON.stringify(mid)}`);
+            at += STALE_MS + 1;
+            await boot().tick();
+            const row = await runOf(run.id);
+            assert.deepEqual([row.status, Number(row.cost_usd), row.hold], ['error', 0.02, null], JSON.stringify(row));
+            const paidX = await monthOf(k.id);
+            assert.ok(near(paidX.spent, 0.02) && near(paidX.reserved, 0), `charged once, nothing held after the tick: ${JSON.stringify(paidX)}`);
+            assert.equal(sent.length - before, 0, 'no event');
+            assert.equal((await db.prepare('SELECT count(*)::int AS n FROM search_monitor_seen WHERE monitor_id = ?').get(monX.id)).n, 0, 'nothing marked seen');
+            assert.equal((await boot().get(owner, monX.id)).runs, 1, 'counted once');
+        }
+        // The recovery itself fails too (the process stops): the ref keeps the answer's cost, so the tick charges it, once.
+        {
+            const k = await keyFor(owner);
+            const f = failOnce(/INSERT INTO search_monitor_seen|SET finished_at/, Infinity);
+            const proc = createMonitors({ db: f.db, search: pays, keys, webhooks, now: clock, log: quiet, CHARGE });
+            const monY = await proc.create(owner, { ...body, name: 'Stopped-end lanterns' }, { keyId: k.id });
+            const run = await proc.runNow(owner, monY.id).catch((e) => ({ threw: e.message }));
+            assert.equal(run.threw, undefined, run.threw);
+            const leftRow = await runOf(run.id);
+            assert.ok(leftRow.status === 'running' && leftRow.hold && near(leftRow.hold.cost_usd, 0.02), `the ref keeps what the answer cost: ${JSON.stringify(leftRow)}`);
+            at += STALE_MS + 1;
+            await boot().tick();
+            await boot().tick();
+            const paidY = await monthOf(k.id);
+            assert.ok(near(paidY.spent, 0.02) && near(paidY.reserved, 0), `the tick charges the answer's $0.02, once: ${JSON.stringify(paidY)}`);
+            const closedY = await runOf(run.id);
+            assert.deepEqual([closedY.status, Number(closedY.cost_usd), closedY.hold], ['error', 0.02, null], JSON.stringify(closedY));
+        }
+        ok('an end whose retries run out charges what the answer cost, once, holds nothing and sends nothing');
 
         // retry-feed-events: a Find feed's end is retried after its records (and their webhooks) were written: the events
         // the rolled-back attempt queued are never sent, only the last attempt's, once each.

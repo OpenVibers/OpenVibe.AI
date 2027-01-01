@@ -200,8 +200,15 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             failed = (err && err.message) ? String(err.message).slice(0, 300) : 'the search failed';
             if (err && err[CHARGE] != null) cost = await settledCharge(err, CHARGE);
         }
+        // What the answer cost goes on the ref on the row before the run's end is written: a run whose end is never
+        // written (the database failing it on every attempt, or the process stopping here) is settled at that cost by
+        // whoever closes it, never given back as if nothing were spent.
+        if (hold) {
+            await db.prepare("UPDATE search_monitor_runs SET hold = ? WHERE id = ? AND status = 'running'").run(JSON.stringify({ ...hold.ref, cost_usd: usd(cost) }), runId)
+                .catch((e) => log.warn(`[monitors] cost ${m.id}: ${e.message}`));
+        }
         // The end of the run is one transaction with its row locked, and closeCutOff() takes the row the same way: either the
-        // tick closed it first (its hold given back at no charge) and nothing here is kept, or this run ends it, and only
+        // tick closed it first (its hold settled at the cost on its ref, 0 before an answer) and nothing here is kept, or this run ends it, and only
         // then are its results marked seen, its feed's records written and the run counted. The hold is settled at what the
         // run cost; a settle that fails leaves the ref and that cost on the row, for the tick to settle (once) later.
         // The database may roll the whole transaction back and run it again (a serialization failure or a deadlock): every
@@ -223,7 +230,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                     if (won) owed = { ...hold.ref, cost_usd: usd(cost) };
                 });
             }
-            // Closed meanwhile as cut off (the settle above then charged nothing: the hold was given back already), or gone
+            // Closed meanwhile as cut off (the settle above then charged nothing: the tick settled the hold already), or gone
             // with its monitor: what it found is not kept, so the next run still finds it new, and nothing is sent.
             if (!won) return { id: runId, status: 'error', new_count: 0, cost_usd: still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
             const fresh = [];
@@ -254,7 +261,7 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 .run(iso(now()), error ? 'error' : 'ok', out ? (out.results || []).length : 0, fresh.length, usd(cost), JSON.stringify(kept), error, owed ? JSON.stringify(owed) : null, runId);
             await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), error, iso(now()), m.id);
             return { id: runId, status: error ? 'error' : 'ok', new_count: fresh.length, cost_usd: usd(cost), ...(error ? { error } : {}), ...(feed ? { feed } : {}), kept };
-        });
+        }).catch((e) => { told = []; return ended(m, runId, started, hold, cost, e); });
         const { kept, ...result } = end;
         for (const x of told) await webhooks.findFeed(x).catch((e) => log.warn(`[find-feeds] ${m.id} ${x.event && x.event.type} ${x.event && x.event.id} webhook: ${e && e.message}`));
         if (kept && kept.length && !m.feed && webhooks && typeof webhooks.emit === 'function') {
@@ -264,6 +271,36 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
             } }).catch((e) => log.warn(`[monitors] webhook ${m.id}: ${e.message}`));
         }
         return result;
+    }
+
+    /** A run whose end the database failed on every attempt (its retries used up): nothing it found is kept or sent, and
+     *  nothing a failed attempt queued is sent. Its row, locked as the end and the tick lock it, ends as an error at what
+     *  the answer cost, and its hold is settled at that cost; a settle that fails leaves the ref and that cost on the row
+     *  for the tick. This failing too leaves the row running with the ref and its cost (written before the end), so
+     *  the tick past the timeout settles it at that cost. It never throws. */
+    async function ended(m, runId, started, hold, cost, cause) {
+        const why = `the run's end could not be written: ${String((cause && cause.message) || 'unknown').slice(0, 200)}`;
+        log.warn(`[monitors] end ${m.id}: ${cause && cause.message}`);
+        try {
+            return await db.tx(async () => {
+                const still = await db.prepare('SELECT status, cost_usd FROM search_monitor_runs WHERE id = ? FOR UPDATE').get(runId);
+                if (!still || still.status !== 'running') return { id: runId, status: 'error', new_count: 0, cost_usd: still ? usd(still.cost_usd) : usd(cost), error: still ? CUT_OFF : 'the monitor was removed while it ran' };
+                let owed = null;
+                if (hold) {
+                    await db.tx(async () => { const h = await keys.resume(hold.ref); if (h) await h.settle({ cost_usd: cost }); }).catch((e) => {
+                        log.warn(`[monitors] settle ${m.id}: ${e.message}`);
+                        owed = { ...hold.ref, cost_usd: usd(cost) };
+                    });
+                }
+                await db.prepare("UPDATE search_monitor_runs SET finished_at = ?, status = 'error', found = 0, new_count = 0, cost_usd = ?, results = ?, error = ?, hold = ? WHERE id = ?")
+                    .run(iso(now()), usd(cost), '[]', why, owed ? JSON.stringify(owed) : null, runId);
+                await db.prepare('UPDATE search_monitors SET last_run_at = ?, last_error = ?, runs = runs + 1, updated_at = ? WHERE id = ?').run(iso(started), why, iso(now()), m.id);
+                return { id: runId, status: 'error', new_count: 0, cost_usd: usd(cost), error: why };
+            });
+        } catch (e) {
+            log.warn(`[monitors] end ${m.id} left for the tick: ${e && e.message}`);
+            return { id: runId, status: 'error', new_count: 0, cost_usd: usd(cost), error: why };
+        }
     }
 
     /** Run it now (outside its schedule), and say what was new. */
@@ -277,8 +314,9 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
 
     /**
      * Runs left 'running' by a process that stopped mid-run: started before `before` and not going here. Each gives its
-     * key hold back (no answer, so no charge) and then ends as an error, its cost what the key was charged for it (0, or
-     * what the process that ran it settled first); when the hold cannot be given back the run is left as it is
+     * key hold back (no answer, so no charge; an answer that came, the cost it wrote on the ref is charged) and then ends
+     * as an error, its cost what the key was charged for it (0, that answer's cost, or what the process that ran it
+     * settled first); when the hold cannot be given back the run is left as it is
      * (`kept`), so the next round tries again and its ref is never lost. Runs that ended but whose settle failed (their
      * ref still on the row, with what they cost) are settled at that cost. Every page is read, never only the first.
      * Each run is taken with its row locked, as the end of a run takes it (runIt): one of the two ends it, never both;
@@ -298,7 +336,8 @@ function createMonitors({ db, search, keys = null, webhooks = null, now = () => 
                 if (!keys) throw new Error('no Exchange keys here');
                 const h = await keys.resume(ref);        // null: settled already, so nothing is held
                 const owed = ref.cost_usd != null && Number.isFinite(Number(ref.cost_usd)) ? Number(ref.cost_usd) : Number(cur.cost_usd) || 0;
-                if (h) await h.settle({ cost_usd: running ? 0 : owed });
+                // A running run settles at the cost its answer wrote on the ref (0 when it never answered).
+                if (h) await h.settle({ cost_usd: owed });
                 const u = await db.prepare("SELECT cost_usd FROM exchange_key_usage WHERE id = ? AND key_id = ? AND status <> 'reserved'").get(String(ref.id), String(ref.key_id));
                 charged = u ? usd(u.cost_usd) : null;
             }
