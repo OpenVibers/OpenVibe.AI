@@ -17,6 +17,7 @@ const os = require('os');
 const path = require('path');
 const { boot, request, token, suite, ALL, trimProviders, resetTables } = require('./helpers');
 const { AiError } = require('../server/util');
+const { createBatcher } = require('../server/batch/batcher');
 
 const t = suite('batch-run');
 const MODEL = 'gpt-4o-mini';
@@ -717,10 +718,10 @@ t.test('a batch run their yes pays, cancelled before it was sent, gives its hold
 // queue. (A) Its deadline passes after the person took their yes back: the re-route asked a provider on the ordinary path
 // and held and charged their Balance. (B) Its group is sent after the yes was taken back: the provider was given the work,
 // and its answer was charged to them. Both now stop the run uncharged, and the other runs of the group still go.
-async function consentBatchBoot(stub, billing, label) {
+async function consentBatchBoot(stub, billing, label, { clock = undefined, env = {} } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), `ov-batch-run-consent-${label}-`));
-    return bootWith(stub, { dir, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
-        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai' } });
+    return bootWith(stub, { dir, clock, env: { AI_CREDITS: '1', USAGE_SAMPLES: 'off', OV_BILLING_INTERNAL_URL: billing.url, OV_NETWORK_INTERNAL_URL: billing.url,
+        OV_OAUTH_CLIENT_SECRET: 'test-secret', OV_OAUTH_CLIENT_ID: 'ai', ...env } });
 }
 const consentRun = (h, person, tok, options = {}) => request(h.base, 'POST', '/api/v1/runs', { tok, body: {
     workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: person }, pay: 'person',
@@ -840,6 +841,97 @@ t.test('a batch run whose payer\'s yes cannot be read is not sent on that pass, 
         assert.strictEqual((await h.db.prepare('SELECT status FROM runs WHERE id = ?').get(res.body.run.id)).status, 'queued');
         h.runs.consentWithdrawn = real;
         assert.strictEqual((await h.batcher.submitOnce()).sent, 1, 'the next pass sends it');
+    } finally { h.runs.consentWithdrawn = real; await h.stop(); await stub.close(); await billing.close(); }
+});
+
+// AI#1300 review of b05e139a, C1: worker A took its send claim, then waited on the payer's yes past the claim's lifetime
+// (the claim was only renewed once the upload began). Worker B released the claim and sent the item; A, resumed, sent it
+// again. The claim is renewed from the moment it is taken now, and A checks it is still its own, unexpired, before the
+// upload. The clock is the test's, and the claim lifetime long enough that no real-time renewal runs during the test.
+t.test('expiry-during-consent: a send whose claim lapsed while the payer\'s yes was read is not sent a second time', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const TTL = 60000;
+    let now = Date.now();
+    const clock = { now: () => now };
+    const h = await consentBatchBoot(stub, billing, 'expiry-during-consent', { clock, env: { AI_BATCH_NATIVE_CLAIM_TTL_MS: String(TTL) } });
+    const other = createBatcher({ db: h.db, runs: h.runs, registry: h.registry, config: h.config, clock, log: { warn() {}, log() {} } });
+    const real = h.runs.consentWithdrawn;
+    try {
+        const PERSON = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D6';
+        await h.spendConsents.put(PERSON, 'live', { task_cap_vibes: 100 });
+        const res = await consentRun(h, PERSON, token('live', ALL));
+        assert.strictEqual(res.status, 202, res.text.slice(0, 300));
+        // Old enough to be sent by the test's clock (the batcher reads that one, not the wall clock).
+        await h.db.prepare("UPDATE batch_queue SET created_at = ? WHERE status = 'queued'").run(new Date(now - 120000).toISOString());
+        // Worker A's first read of the yes is held until the test lets it go; every other read is the real one.
+        let reached; let release;
+        const atRead = new Promise((r) => { reached = r; });
+        const gate = new Promise((r) => { release = r; });
+        let held = false;
+        h.runs.consentWithdrawn = async (id) => {
+            if (!held) { held = true; reached(); await gate; }
+            return real(id);
+        };
+        const sendingA = h.batcher.submitOnce();
+        await Promise.race([atRead, sendingA.then((r) => { throw new Error(`A finished before it read the yes: ${JSON.stringify(r)}`); })]);
+        const started = now;
+        now = started + TTL - 1;
+        assert.strictEqual((await other.submitOnce()).sent, 0, 'one millisecond before the claim lapses, B takes nothing');
+        assert.strictEqual(stub.state.batches.size, 0);
+        now = started + TTL + 1;
+        assert.strictEqual((await other.submitOnce()).sent, 1, 'once it lapsed, B releases it and sends the item');
+        assert.strictEqual(stub.state.batches.size, 1);
+        release();
+        const a = await sendingA;
+        assert.strictEqual(a.sent, 0, `A, whose claim lapsed, sends nothing (${JSON.stringify(a)})`);
+        assert.strictEqual(stub.state.batches.size, 1, 'the provider is given the item once');
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/files').length, 1, 'and one file');
+        const item = await h.db.prepare('SELECT status, job_id FROM batch_queue WHERE run_id = ?').get(res.body.run.id);
+        const job = await h.db.prepare('SELECT status FROM provider_batches WHERE id = ?').get(item.job_id);
+        assert.deepStrictEqual({ item: item.status, job: job.status }, { item: 'submitted', job: 'submitted' }, 'the item is B\'s batch\'s');
+    } finally { h.runs.consentWithdrawn = real; await h.stop(); await stub.close(); await billing.close(); }
+});
+
+// AI#1300 review of b05e139a, C2: the yes was there when the re-route read it, and taken back before the run started. The
+// run refused to spend (runs.js), yet its queue row said it re-routed. It says why it ended now, and the pass does not count
+// it as re-routed; a run whose yes stays re-routes as before.
+t.test('withdraw-during-reroute: a yes taken back between the re-route\'s read and the run ends the item, not re-routes it', async () => {
+    const stub = await stubProvider();
+    const billing = await fakeBilling();
+    const h = await consentBatchBoot(stub, billing, 'withdraw-during-reroute');
+    const real = h.runs.consentWithdrawn;
+    try {
+        const GONE = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D7';
+        const STAYS = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2D8';
+        await h.spendConsents.put(GONE, 'live', { task_cap_vibes: 100 });
+        await h.spendConsents.put(STAYS, 'live', { task_cap_vibes: 100 });
+        const goneTok = token('live', ALL);
+        const a = await consentRun(h, GONE, goneTok, { deadline_hours: 1 });
+        const b = await consentRun(h, STAYS, token('live', ALL), { deadline_hours: 1 });
+        assert.strictEqual(a.status, 202, a.text.slice(0, 300));
+        assert.strictEqual(b.status, 202, b.text.slice(0, 300));
+        // The batcher's read finds GONE's yes; it is taken back right after, before the run starts.
+        h.runs.consentWithdrawn = async (id) => {
+            const out = await real(id);
+            if (id === a.body.run.id) await h.spendConsents.remove(GONE, 'live');
+            return out;
+        };
+        await h.db.prepare('UPDATE batch_queue SET deadline_at = ?').run(new Date(Date.now() - 1000).toISOString());
+        const pass = await h.batcher.submitOnce();
+        assert.strictEqual(pass.rerouted, 1, `only the run whose yes stays counts as re-routed (${JSON.stringify(pass)})`);
+        const state = async (runId) => {
+            const run = await h.db.prepare('SELECT status, error_code FROM runs WHERE id = ?').get(runId);
+            const item = await h.db.prepare('SELECT status, error_code FROM batch_queue WHERE run_id = ?').get(runId);
+            return { run: run.status, runCode: run.error_code, item: item.status, itemCode: item.error_code };
+        };
+        assert.deepStrictEqual(await state(a.body.run.id), { run: 'failed', runCode: 'ai.spend_not_allowed', item: 'failed', itemCode: 'ai.spend_not_allowed' },
+            'the run and its queue row both say the yes was taken back');
+        assert.deepStrictEqual(await state(b.body.run.id), { run: 'succeeded', runCode: null, item: 'rerouted', itemCode: 'batch.rerouted' },
+            'the run whose yes stays re-routes');
+        assert.strictEqual(stub.state.calls.filter((c) => c.path === '/v1/chat/completions').length, 1, 'only the re-routed run asks a provider');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(a.body.run.id)).n), 0, 'its hold on the cap goes back');
+        assert.strictEqual(await h.spendConsents.taskSpent(jtiOfTok(goneTok), GONE), 0n, 'the task counts nothing');
     } finally { h.runs.consentWithdrawn = real; await h.stop(); await stub.close(); await billing.close(); }
 });
 
