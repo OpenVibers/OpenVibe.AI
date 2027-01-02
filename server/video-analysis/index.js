@@ -206,17 +206,33 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
         }));
     }
 
-    async function emit(row, { step = null, status = null, error = null, requester = null } = {}) {
-        try {
-            await events.videoAnalysisUpdated({
-                runId: row.run_id || row.id, analysisId: row.id, status: status || row.status,
-                step: step == null ? row.step : step, progress: row.progress, steps: row.steps, depth: row.depth,
-                requester: requester || { type: 'service', id: 'ai' },
-                on_behalf_of: row.owner || null,
-                url: 'https://openvibe.exchange/video-analysis/' + (row.run_id || row.id),
-                error,
-            });
-        } catch (err) { log.warn('[video-analysis] event failed: ' + String((err && err.message) || err).slice(0, 160)); }
+    async function notify(row, { step = null, status = null, error = null, requester = null } = {}) {
+        await events.videoAnalysisUpdated({
+            runId: row.run_id || row.id, analysisId: row.id, status: status || row.status,
+            step: step == null ? row.step : step, progress: row.progress, steps: row.steps, depth: row.depth,
+            requester: requester || { type: 'service', id: 'ai' },
+            on_behalf_of: row.owner || null,
+            url: 'https://openvibe.exchange/video-analysis/' + (row.run_id || row.id),
+            error,
+        });
+    }
+
+    async function emit(row, options) {
+        try { await notify(row, options); }
+        catch (err) { log.warn('[video-analysis] event failed: ' + String((err && err.message) || err).slice(0, 160)); }
+    }
+
+    // Unlike progress updates, a failed boot notice must roll back recovery so the next boot can retry it.
+    async function runInterrupted(runRow) {
+        if (!runRow || runRow.workflow_key !== 'video.analyze' || runRow.status !== 'failed') return null;
+        const row = await store.get(runRow.id);
+        if (!row || !['queued', 'running'].includes(row.status)) return null;
+        const at = iso(runRow.finished_at || clock.now());
+        const error = { code: runRow.error_code || 'run.interrupted', detail: String(runRow.error_detail || 'the service restarted while this run was in progress').slice(0, 500) };
+        const steps = row.steps.map(s => s.status === 'running' ? { ...s, status: 'failed', finished_at: at } : s);
+        const ended = await store.failWaiting(row.id, steps, error, at);
+        if (ended) await notify(ended, { error, requester: runRow.requester_type ? { type: runRow.requester_type, id: runRow.requester_id } : null });
+        return ended;
     }
 
     async function startStep(row, key, detail, progress, requester = null) {
@@ -505,7 +521,7 @@ function createVideoAnalysis({ config = {}, db, clock = { now: () => Date.now() 
         return path.join(workDir(), String(runId), 'frame-' + String(index).padStart(3, '0') + '.jpg');
     }
 
-    return { run, depths, priceOf, store, source, ffmpeg, framePath, sweep };
+    return { run, runInterrupted, depths, priceOf, store, source, ffmpeg, framePath, sweep };
 }
 
 module.exports = { createVideoAnalysis, pickTimes, wordsOf, verifyEntities, verifyChapters, ownerOf, viewerOf };

@@ -241,8 +241,11 @@ async function start({ searchFetch = null, config, db: givenDb = null, clock = {
     const runs = createRuns({ choices, db, registry, engine, shadowLineage, cache, quotas, config, clock, log, userModules, credentials, preferences, tiers, projectSecrets, pool, runBudgets, credits: creditsRef, community, presets, receipts, abuse, webhooks, batch: batchRef, spendConsents, ownerConfig, caps: taskKindCaps,
         // BA2: a run that waits for a provider's batch answer is not interrupted by a restart: it stays
         // queued until the batcher finishes it (the provider is still working on it).
-        // A deep dive whose run a restart fails ends its own row too, and says so (server/deep-dive/).
-        onInterrupted: (row) => (deepDive && typeof deepDive.runInterrupted === 'function' ? deepDive.runInterrupted(row) : null),
+        // End the workflow's waiting row and queue its notice in the same transaction as the interrupted run.
+        onInterrupted: (row) => {
+            const worker = row.workflow_key === 'video.analyze' ? videoAnalysis : deepDive;
+            return worker && typeof worker.runInterrupted === 'function' ? worker.runInterrupted(row) : null;
+        },
         batchWaiting: async (runId) => {
             const row = await db.prepare("SELECT 1 AS one FROM batch_queue WHERE run_id = ? AND status IN ('queued', 'submitted', 'settling') LIMIT 1").get(runId).catch(() => null);
             return Boolean(row);
