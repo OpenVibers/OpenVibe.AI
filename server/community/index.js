@@ -478,23 +478,29 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     }
 
     /** A canary round and the model fingerprint: the model the machine's server reports must be the one declared. */
-    async function verify(offer, model) {
+    async function verify(offer, model, signal = null) {
+        signal?.throwIfAborted();
         const key = keyOf(offer, model);
         await db.prepare(`INSERT INTO community_offers (offer_key, offer_id, machine_id, owner_subject, model, models, price_in, price_out, status, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?) ON CONFLICT (offer_key) DO NOTHING`)
             .run(key, offer.offer_id, offer.machine_id, offer.owner, model, JSON.stringify(offer.models), offer.price.in_per_million, offer.price.out_per_million, nowIso(clock), nowIso(clock));
         let missing = 0;
         for (const canary of CANARY_PROMPTS) {
+            signal?.throwIfAborted();
             let answer;
             try {
-                answer = await dispatch(offer, model, canary.messages, { maxTokens: 64, temperature: 0, timeoutMs: cfg.canaryTimeoutMs || 30000, requestId: `canary-${key}` });
+                answer = await dispatch(offer, model, canary.messages, { maxTokens: 64, temperature: 0, timeoutMs: cfg.canaryTimeoutMs || 30000, requestId: `canary-${key}`, signal });
+                signal?.throwIfAborted();
                 await noteDispatch(offer, model, true);
             } catch (err) {
+                // An intentional cancellation is not evidence that verification failed.
+                signal?.throwIfAborted();
                 if (err && (err.code === 'community.busy' || err.code === 'community.not_open')) throw err;
                 await noteDispatch(offer, model, false);
                 await markCanary(key, { ok: false, reason: `canary_call: ${String(err && err.message || err).slice(0, 200)}` });
                 throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} failed its canary: ${String(err && err.message || err).slice(0, 200)}`);
             }
+            signal?.throwIfAborted();
             // Every canary answer must carry the model its server reported itself (machines.js and endpoints.js never
             // fill it from the request), and each must fingerprint-match — not only the last one's.
             if (!answer.model) missing++;
@@ -507,6 +513,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
                 throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} failed its canary prompt`);
             }
         }
+        signal?.throwIfAborted();
         if (missing) {
             await markUnverified(key, `fingerprint: ${missing} of ${CANARY_PROMPTS.length} canary answers carried no model reported by the machine's own server`);
             throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} reported no model of its own to verify (an echo of the request is not evidence)`);
@@ -516,9 +523,11 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     }
 
     /** Verify when there is no recent successful canary; a failed offer is never retried by traffic. */
-    async function ensure(offer, model) {
+    async function ensure(offer, model, signal = null) {
+        signal?.throwIfAborted();
         const key = keyOf(offer, model);
         const s = await stateOf(key);
+        signal?.throwIfAborted();
         if (s && s.status === 'failed') throw new AiError(503, 'community.verification_failed', `community machine ${offer.machine_id} failed verification: ${s.failure_reason || 'no reason recorded'}`);
         const recent = s && s.last_canary_at && clock.now() - Date.parse(s.last_canary_at) < (cfg.canaryMaxAgeMs || 6 * 60 * 60 * 1000);
         if (s && s.status === 'verified' && recent) return;
@@ -527,7 +536,7 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         if (recent && s.status === 'new' && String(s.failure_reason || '').startsWith(UNVERIFIED)) {
             throw new AiError(502, 'community.verification_failed', `community machine ${offer.machine_id} is not verified: ${s.failure_reason}`);
         }
-        await verify(offer, model);
+        await verify(offer, model, signal);
     }
 
     async function followers(owner) {
@@ -777,15 +786,29 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
     async function execute({ route = null, operation = 'chat', req = {}, ctx = {}, measure = false, elseAnswers = null } = {}) {
         const chosen = await choose({ ctx, operation, route });
         if (!chosen) return null;
+        const stop = ctx.signal || null;
+        const cancelled = () => new AiError(409, 'run.cancelled', 'run was cancelled');
+        // Bound the complete verification round too when someone waits and another answer is available.
+        // An interrupted round never supplies verification evidence or permits the person's prompt.
+        const verificationLimit = typeof elseAnswers === 'function' ? slowOffers.limit() : 0;
+        const verificationCut = verificationLimit ? firstAnswerCut(verificationLimit, stop, elseAnswers) : null;
+        const verificationTimedOut = () => new AiError(504, 'community.first_answer', 'verification exceeded the first-answer limit while a person waits');
         try {
+            if (stop && stop.aborted) throw cancelled();
             // The same checks as one machine: a canary round when there is no recent one, keyed on the pool's exact
             // membership (pools.identity), so another member or head starts unverified.
-            await ensure(chosen.offer, chosen.model);
+            await ensure(chosen.offer, chosen.model, verificationCut ? verificationCut.signal : stop);
+            if (stop && stop.aborted) throw cancelled();
+            if (verificationCut && verificationCut.fired) throw verificationTimedOut();
         } catch (err) {
+            if (stop && stop.aborted) throw cancelled();
+            if (verificationCut && verificationCut.fired) throw verificationTimedOut();
             // A pool that failed verification is free tier only (the pooled machines design): it may still answer a
             // free-tier request, earns nothing for it, and says `verification: failed`. A single machine that fails
             // is not used at all, as before.
             if (!(chosen.offer.pool && freeTier(ctx) && err && err.code === 'community.verification_failed')) throw err;
+        } finally {
+            verificationCut?.clear();
         }
         // The canary round may just have verified it: this first answer already earns and is no longer free-tier only.
         const fresh = await stateOf(chosen.key);
@@ -845,8 +868,6 @@ function createCommunity({ db, config, env = process.env, machines = null, endpo
         // answer comes whole, not streamed, so the limit bounds the answer itself. `measure` is the router's quick route.
         const limit = typeof elseAnswers === 'function' && slowOffers.slow('community', chosen.key) && slowOffers.limit() < timeoutMs ? slowOffers.limit() : 0;
         // The run's own Stop (ctx.signal) ends the call too, and is never read as the cut: cut.fired is our timer alone.
-        const stop = ctx.signal || null;
-        const cancelled = () => new AiError(409, 'run.cancelled', 'run was cancelled');
         const cut = limit ? firstAnswerCut(limit, stop, elseAnswers) : null;
         try {
             if (stop && stop.aborted) throw cancelled();
