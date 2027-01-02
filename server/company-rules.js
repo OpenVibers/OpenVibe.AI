@@ -52,10 +52,11 @@ const P = {
     clip: 'https://github.com/openai/CLIP/blob/main/LICENSE', clipCard: 'https://github.com/openai/CLIP/blob/main/model-card.md',
     bge: 'https://huggingface.co/BAAI/bge-small-en-v1.5',
 };
+const QWEN_WHISPER_READ = '2027-01-02';
 const r = (says, source, read_on = READ) => ({ says, source, read_on });
 // A license that sets no age, no place and no business rule says so, each line with its own page.
-const FREE_LICENSE = (name, page, business = `Private or business, under the ${name} license.`) => ({
-    age: r(`Its license (${name}) sets no age.`, page), places: r(`Its license (${name}) sets no place.`, page), business: r(business, page),
+const FREE_LICENSE = (name, page, business = `Private or business, under the ${name} license.`, read_on = READ) => ({
+    age: r(`Its license (${name}) sets no age.`, page, read_on), places: r(`Its license (${name}) sets no place.`, page, read_on), business: r(business, page, read_on),
 });
 
 const LLAMA_WHO = (license) => ({
@@ -80,6 +81,12 @@ const COMPANIES = [
     { id: 'openai-whisper', company: 'OpenAI', pages: ['github.com/openai/whisper/'], match: /^whisper\/whisper\.cpp$/, open: true,
         ...FREE_LICENSE('MIT', P.whisper),
         may_not: [r('Its license adds no use bans; its model card warns against transcribing people recorded without their consent, and against high-stakes decisions.', P.whisperCard)] },
+    // OpenAI's original Whisper weight releases, not the hosted whisper-1 API or unknown future versions.
+    // https://github.com/openai/whisper/blob/main/README.md explicitly licenses the original weights under MIT.
+    { id: 'openai-whisper-weights', company: 'OpenAI', pages: ['github.com/openai/whisper/'],
+        match: /^openai\/whisper-(?:(?:tiny|base|small|medium)(?:\.en)?|large(?:-v[123])?|large-v3-turbo|turbo)$/, open: true,
+        ...FREE_LICENSE('MIT', P.whisper, undefined, QWEN_WHISPER_READ),
+        may_not: [r('Its license adds no use bans; its model card warns against transcribing people recorded without their consent, and against high-stakes decisions.', P.whisperCard, QWEN_WHISPER_READ)] },
     { id: 'openai-clip', company: 'OpenAI', pages: ['github.com/openai/CLIP/'], match: /^(clip|local)\/clip-vit-b-32$/, open: true,
         ...FREE_LICENSE('MIT', P.clip),
         may_not: [
@@ -151,9 +158,27 @@ const COMPANIES = [
             r('Not for military, warfare, nuclear or spying uses.', P.metaUse),
             r('No face recognition or tracking a person by their body without a lawful basis and consent.', P.metaUse),
         ] },
-    { id: 'qwen3', company: 'Qwen', pages: ['huggingface.co/Qwen/'], match: /^qwen\/qwen3-235b-a22b/, open: true,
+    { id: 'qwen3', company: 'Qwen', pages: ['huggingface.co/Qwen/'], match: /^qwen\/qwen3-235b-a22b$/, open: true,
         ...FREE_LICENSE('Apache 2.0', P.qwen3),
         may_not: [r('Its license adds no use bans; keep its license notice.', P.qwen3)] },
+    // Exact published Qwen weight releases, each with its own license page; never a Qwen3 family wildcard.
+    // Chutes identifies Qwen3-32B-TEE as Qwen3-32B weights: https://chutes.ai/docs/models/chutes-qwen-qwen3-32b-tee/
+    ...[
+        ['Qwen3-0.6B'], ['Qwen3-1.7B'], ['Qwen3-4B'], ['Qwen3-8B'], ['Qwen3-14B'], ['Qwen3-32B', '/blob/main/LICENSE', 'Qwen3-32B-TEE'],
+        ['Qwen3-30B-A3B'], ['Qwen3-4B-Instruct-2507'], ['Qwen3-4B-Thinking-2507'],
+        ['Qwen3-30B-A3B-Instruct-2507'], ['Qwen3-30B-A3B-Thinking-2507'],
+        ['Qwen3-235B-A22B-Instruct-2507'], ['Qwen3-235B-A22B-Thinking-2507'],
+        ['Qwen3-Coder-30B-A3B-Instruct'], ['Qwen3-Coder-480B-A35B-Instruct'],
+        ['Qwen3-Next-80B-A3B-Thinking'], ['Qwen3-Next-80B-A3B-Instruct', ''], ['Qwen3-Coder-Next', ''],
+        ['Qwen3.8-27B'],
+    ].map(([model, suffix = '/blob/main/LICENSE', alias]) => {
+        const page = `https://huggingface.co/Qwen/${model}${suffix}`;
+        const names = [model, ...(alias ? [alias] : [])].map(m => m.toLowerCase().replace(/\./g, '\\.'));
+        return { id: `qwen-weight-${model.toLowerCase()}`, company: 'Qwen', pages: ['huggingface.co/Qwen/'],
+            match: new RegExp(`^qwen/(?:${names.join('|')})$`), open: true,
+            ...FREE_LICENSE('Apache 2.0', page, undefined, QWEN_WHISPER_READ),
+            may_not: [r('Its license adds no use bans; keep its license notice.', page, QWEN_WHISPER_READ)] };
+    }),
     { id: 'xai', company: 'xAI', pages: ['x.ai'], match: /^x-?ai\//,
         age: r('13 or older; 13 to 17 only with a parent\'s permission.', P.xaiTerms),
         places: r('Only where it offers the service.', P.xaiUsage),
