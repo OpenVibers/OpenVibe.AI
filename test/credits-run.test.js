@@ -1408,6 +1408,40 @@ t.test('a paid run stopped while it waits in the queue gives its hold back at on
     } finally { up.open(); await h.stop(); await up.close(); await billing.close(); }
 });
 
+// AI#1131's reading: the yes is read again when a run is stored, but a run admitted then queued still ran and was charged
+// when the person took their yes back while it waited. The queued run now asks again right before it starts.
+t.test('a paid run waiting in the queue when the person takes their yes back never runs and is not charged', async () => {
+    const billing = await fakeBilling();
+    const up = await upstream('gate');
+    const h = await bootWith(billing, { AI_MAX_CONCURRENT_RUNS: '1' });
+    try {
+        await seed(h, up, { cost: { in_per_mtok: 1, out_per_mtok: 5000 } });
+        const me = userToken('openvibe.ai');
+        assert.strictEqual((await request(h.base, 'PUT', '/api/v1/me/spend/live', { tok: me, body: { task_cap_vibes: 100 } })).status, 200);
+        const body = { workflow: 'ai.complete', input: { messages: [{ role: 'user', content: 'review this' }] }, on_behalf_of: { type: 'user', id: PERSON }, pay: 'person', max_cost_usd: 5 };
+        const first = request(h.base, 'POST', '/api/v1/runs?wait=8000', { tok: token('live', ALL), body }).catch((err) => ({ body: { run: { status: String(err) } } }));
+        await up.until(1);
+        const task = token('live', ALL);
+        const jti = JSON.parse(Buffer.from(task.split('.')[1], 'base64url').toString()).jti;
+        const queued = await request(h.base, 'POST', '/api/v1/runs', { tok: task, body });
+        assert.strictEqual(queued.body.run.status, 'queued', queued.text.slice(0, 300));
+        const id = queued.body.run.id;
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 1, 'the queued run holds its limit');
+        const holdsBefore = billing.calls.filter((c) => c.path === '/internal/credits/holds').length;
+        assert.strictEqual((await request(h.base, 'DELETE', '/api/v1/me/spend/live', { tok: me })).status, 200);
+        up.open();
+        assert.strictEqual((await first).body.run.status, 'succeeded', 'the run that had started before the no ends as it was');
+        const entry = h.runs.inflight.get(id);
+        if (entry) await entry.promise;
+        const run = await h.db.prepare('SELECT status, error_code FROM runs WHERE id = ?').get(id);
+        assert.deepStrictEqual({ status: run.status, code: run.error_code }, { status: 'failed', code: 'ai.spend_not_allowed' }, 'the queued run stopped when its turn came');
+        assert.strictEqual(up.calls, 1, 'it never reached the provider');
+        assert.strictEqual(billing.calls.filter((c) => c.path === '/internal/credits/holds').length, holdsBefore, 'their Balance was never held for it');
+        assert.strictEqual(Number((await h.db.prepare('SELECT COUNT(*) AS n FROM spend_task_holds WHERE run_id = ?').get(id)).n), 0, 'its hold on the cap is given back');
+        assert.strictEqual(await h.spendConsents.taskSpent(jti, PERSON), 0n, 'nothing goes on their task');
+    } finally { up.open(); await h.stop(); await up.close(); await billing.close(); }
+});
+
 // A run the locked admission refuses (its yes was taken back a moment ago, or runs started together took the cap) is not
 // stored, so it is not counted either: the quotas' request counters and the files it carried stay as they were.
 t.test('a paid run refused when it is stored is not counted against the quotas', async () => {
