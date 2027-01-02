@@ -39,7 +39,7 @@ const DOMAIN = {
     mistral: 'mistral.ai', cohere: 'cohere.com', gemini: 'google.dev',
     tencent: 'tencent.com|tencentcloud.com',
     iteracompute: 'iteracompute.com', sable: 'sableapi.com', inception: 'inceptionlabs.ai', dosai: 'dos.ai', 'runpod-vllm': 'runpod.io', meta: 'meta.ai', altare: 'altare.global',
-    fal: 'fal.ai', bfl: 'bfl.ai', recraft: 'recraft.ai', ideogram: 'ideogram.ai', deepgram: 'deepgram.com', voyage: 'voyageai.com', stability: 'stability.ai|comfy.org',
+    fal: 'fal.ai', bfl: 'bfl.ai', recraft: 'recraft.ai', ideogram: 'ideogram.ai', deepgram: 'deepgram.com', voyage: 'voyageai.com', exa: 'exa.ai', tavily: 'tavily.com', stability: 'stability.ai|comfy.org',
 };
 const onItsOwnSite = (url, key) => {
     const host = new URL(url).hostname;
