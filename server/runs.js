@@ -736,7 +736,8 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
         // hold counts too (12-24); a run the yes pays is admitted again, under a lock, where it is stored (below).
         let spendLeft = null;
         if (spendConsent) {
-            const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => strictCost ? spendConsent.task_cap_nano : 0n) : 0n;
+            // An unreadable total cannot authorize further spend, just like an exhausted cap.
+            const taskSpent = principal.jti ? await spendConsents.taskSpent(principal.jti, runPerson).catch(() => spendConsent.task_cap_nano) : 0n;
             spendLeft = spendConsent.task_cap_nano - taskSpent;
             // 12-13: and at most the yes's daily cap, every task of today counted.
             if (spendLeft > 0n && spendConsent.day_cap_nano != null && typeof spendConsents.daySpent === 'function') {
