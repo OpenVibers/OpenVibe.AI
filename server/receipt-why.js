@@ -35,7 +35,10 @@ function receiptOf(run) {
     const objective = explain && explain.objective ? String(explain.objective) : '';
     if (OBJECTIVE[objective]) parts.push(OBJECTIVE[objective]);
     else if (reasons.some((r) => /^pinned route/.test(r))) parts.push('the model set for this task');
-    else if (run.choice && run.choice.model && run.choice.model !== 'openvibe/auto') parts.push('the model you chose');
+    // The name beside this sentence is the model that answered (provenance above), which a fallback
+    // or a substitute may have made different from the one asked for: say that a choice was made for
+    // this task, never that the shown name is the chosen one.
+    else if (run.choice && run.choice.model && run.choice.model !== 'openvibe/auto') parts.push('you chose the model for this task');
     else parts.push('the router\'s pick for this task');
     if (reasons.some((r) => /no marginal cost/.test(r))) parts.push('it cost nothing extra');
     if (prov.fallback_used) parts.push('the first choice did not answer, so the next one did');
