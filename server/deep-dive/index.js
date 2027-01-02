@@ -209,7 +209,7 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
             // 1. Plan
             row = await startStep(row, 'plan', 'writing the expert questions', 0.03);
             check();
-            const plan = await llm.call({ routeKey: 'default.json', ...prompts.planPrompt({ question, depth, named: input.sites || [] }), schema: PLAN_OUTPUT, schemaName: 'deep_dive_plan', maxTokens: Math.min(1200, maxOut), signal: ctx.signal, ctx });
+            const plan = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, ...prompts.planPrompt({ question, depth, named: input.sites || [] }), schema: PLAN_OUTPUT, schemaName: 'deep_dive_plan', maxTokens: Math.min(1200, maxOut), signal: ctx.signal, ctx });
             addCall('plan', plan);
             row = await finishStep(row, 'plan', 0.1, `${(plan.json.questions || []).length} questions, ${(plan.json.searches || []).length} searches`);
 
@@ -260,7 +260,7 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
             let chosen = [];
             try {
                 const pickable = allSources.filter((s) => ['web', 'project', 'named'].includes(s.kind));
-                const choose = await llm.call({ routeKey: 'default.json', ...prompts.choosePrompt({ question, depth, limit: siteLimit, sources: pickable.slice(0, 60) }), schema: CHOOSE_OUTPUT, schemaName: 'deep_dive_choose', maxTokens: Math.min(1600, maxOut), signal: ctx.signal, ctx });
+                const choose = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, ...prompts.choosePrompt({ question, depth, limit: siteLimit, sources: pickable.slice(0, 60) }), schema: CHOOSE_OUTPUT, schemaName: 'deep_dive_choose', maxTokens: Math.min(1600, maxOut), signal: ctx.signal, ctx });
                 addCall('choose', choose);
                 for (const c of choose.json.sites || []) {
                     const url = String(c.url || '').replace(/#.*$/, '');
@@ -383,7 +383,7 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
                 let text = null;
                 if (primary && !overBudget()) {
                     try {
-                        text = await llm.call({ routeKey: 'default.json', ...prompts.domAnalysisPrompt({ question, source: { title: site.title, url: site.url }, capture: primary, dom: primary.dom }), schema: ANALYSIS_OUTPUT, schemaName: 'deep_dive_site', maxTokens: Math.min(1800, maxOut), signal: ctx.signal, ctx });
+                        text = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, ...prompts.domAnalysisPrompt({ question, source: { title: site.title, url: site.url }, capture: primary, dom: primary.dom }), schema: ANALYSIS_OUTPUT, schemaName: 'deep_dive_site', maxTokens: Math.min(1800, maxOut), signal: ctx.signal, ctx });
                         addCall('analyse', text);
                     } catch (err) { warnings.push(`analysis of ${hostOf(site.url) || site.url}: ${String((err && err.message) || err).slice(0, 200)}`); }
                 }
@@ -397,7 +397,7 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
                     try {
                         const got = await mediaStore.bytes(cap.media_id, { owner: owner && owner.id, signal: ctx.signal });
                         const image = await fetcher.loadImage({ data_url: `data:${got.mime || 'image/png'};base64,${got.buffer.toString('base64')}`, max_width: cap.viewport === 390 ? 390 : 1024 });
-                        const read = await llm.call({ routeKey: depth === 'expert' ? 'background.vision' : 'default.json', ...prompts.visionPrompt({ question, source: { title: site.title, url: site.url }, viewport: cap.viewport, theme: cap.theme, index: j + 1, total: shots.length }), image, schema: ANALYSIS_OUTPUT, schemaName: 'deep_dive_shot', maxTokens: Math.min(1500, maxOut), signal: ctx.signal, ctx });
+                        const read = await llm.call({ routeKey: depth === 'expert' ? 'background.vision' : 'default.json', options: { latency: 'background' }, ...prompts.visionPrompt({ question, source: { title: site.title, url: site.url }, viewport: cap.viewport, theme: cap.theme, index: j + 1, total: shots.length }), image, schema: ANALYSIS_OUTPUT, schemaName: 'deep_dive_shot', maxTokens: Math.min(1500, maxOut), signal: ctx.signal, ctx });
                         addCall('analyse', read);
                         for (const e of (read.json.evidence || []).slice(0, 6)) evidence.push({ claim: oneLine(e.claim, 600), source_id: sourceId, capture_id: cap.id, crop_id: cap.crops && cap.crops[0] ? cap.crops[0].id : null, url: site.url, read_at: cap.captured_at });
                         if (!vision) vision = read.json;

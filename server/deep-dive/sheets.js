@@ -133,7 +133,7 @@ function createSheets({ search, mediaStore, fetcher = null, llm, log = console, 
                 if (llm && fetcher && typeof fetcher.loadImage === 'function' && !overBudget()) {
                     try {
                         const image = await fetcher.loadImage({ data_url: `data:image/jpeg;base64,${drawn.buffer.toString('base64')}`, max_width: 1600 });
-                        const read = await llm.call({ routeKey: vision, ...require('./prompts').sheetPrompt({ question, query: q, engine: engine.name, recency: sheet.recency, count: sheet.count }), image, schema: require('./schema').SHEET_OUTPUT, schemaName: 'deep_dive_sheet', maxTokens: 1400, signal, ctx });
+                        const read = await llm.call({ routeKey: vision, options: { latency: 'background' }, ...require('./prompts').sheetPrompt({ question, query: q, engine: engine.name, recency: sheet.recency, count: sheet.count }), image, schema: require('./schema').SHEET_OUTPUT, schemaName: 'deep_dive_sheet', maxTokens: 1400, signal, ctx });
                         onCall(read);
                         const j = read.json || {};
                         sheet.reading = oneLine(j.reading, 1500) || null;

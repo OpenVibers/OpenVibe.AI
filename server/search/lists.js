@@ -257,7 +257,7 @@ function createLists({ db, search, llm = null, keys = null, now = () => Date.now
     }
     async function modelStep(r, req) {
         await stillOpen(r);
-        const out = await llm.call({ routeKey: 'default.json', temperature: 0.2, prefer: ANSWER_PREFER, ...req });
+        const out = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, temperature: 0.2, prefer: ANSWER_PREFER, ...req });
         await addCost(r, Number(out.cost_usd) || 0);
         return out.json;
     }
