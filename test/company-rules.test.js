@@ -75,14 +75,14 @@ t.test('a service\'s terms hold only where that company runs it; an open model f
     assert.strictEqual(rulesFor({ slug: 'meta-llama/llama-3.10-x', providers: ['groq'] }).company, null, 'a Llama version nobody read');
 });
 
-t.test('a closed company\'s open model run by another company is not under that company\'s service terms', () => {
+t.test('Whisper weights follow the MIT license rather than OpenAI\'s hosted service terms', () => {
     // Whisper's weights are open (MIT): Together or a GPU host running "openai/whisper-large-v3" is not OpenAI's API,
     // and model sync never marks such a row open_weights, so the slug alone must not bring OpenAI's terms.
     for (const providers of [['together'], ['openai', 'together'], []]) {
         const w = rulesFor({ slug: 'openai/whisper-large-v3', providers });
-        assert.strictEqual(w.company, null, providers.join(','));
-        assert.deepStrictEqual(w.age, NC);
-        assert.deepStrictEqual(w.may_not, [NC]);
+        assert.strictEqual(w.company, 'OpenAI', providers.join(','));
+        assert.deepStrictEqual(w.age, { says: 'Its license (MIT) sets no age.', source: 'https://github.com/openai/whisper/blob/main/LICENSE', read_on: '2027-01-02' });
+        assert.strictEqual(w.may_not[0].source, 'https://github.com/openai/whisper/blob/main/model-card.md');
         assert.strictEqual(w.key.answer, 'open', `Whisper is an open model, not run on our key as OpenAI's service (${providers.join(',')})`);
     }
     assert.strictEqual(rulesFor({ slug: 'openai/gpt-4o', providers: ['openrouter'] }).key.answer, 'ours', 'a closed model stays on our key');
@@ -183,9 +183,9 @@ t.test('the models API gives each model its company\'s rules', async () => {
 
     const whisper = await request(h.base, 'GET', '/api/v1/exchange/models/openai/whisper-large-v3');
     assert.strictEqual(whisper.status, 200, whisper.text);
-    assert.strictEqual(whisper.body.rules.company, null, 'Acme Lab runs Whisper\'s open weights: OpenAI\'s API terms are not its rules');
-    assert.deepStrictEqual(whisper.body.rules.places, NC);
-    assert.deepStrictEqual(whisper.body.rules.may_not, [NC]);
+    assert.strictEqual(whisper.body.rules.company, 'OpenAI', 'Acme Lab runs Whisper\'s open weights: their MIT license is its rule');
+    assert.deepStrictEqual(whisper.body.rules.places, { says: 'Its license (MIT) sets no place.', source: 'https://github.com/openai/whisper/blob/main/LICENSE', read_on: '2027-01-02' });
+    assert.strictEqual(whisper.body.rules.may_not[0].source, 'https://github.com/openai/whisper/blob/main/model-card.md');
     assert.strictEqual(whisper.body.rules.key.answer, 'open', 'Whisper\'s weights are open, even when model sync leaves open_weights unset');
 
     // gpt-oss as model sync lists it from another company: its own license, through the models API.
