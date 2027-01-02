@@ -16,7 +16,7 @@ assert.deepStrictEqual(receiptOf(run({ objective: null, reasons: ['pinned route:
 assert.strictEqual(receiptOf(run({ objective: 'own-machine', reasons: [] }, { model: 'llama-3.3-70b' })).why, 'your own computer answered');
 assert.strictEqual(receiptOf(run({ reasons: ['the answer was reused from run run_X; no provider was called'] }, { cached_from: 'run_X' })).why,
     'the same question was answered a moment ago; that answer was reused and no model was called');
-assert.strictEqual(receiptOf(run({ objective: 'weird', reasons: [] }, {}, { choice: { model: 'deepseek/deepseek-flash' } })).why, 'the model you chose');
+assert.strictEqual(receiptOf(run({ objective: 'weird', reasons: [] }, {}, { choice: { model: 'deepseek/deepseek-flash' } })).why, 'you chose the model for this task');
 assert.strictEqual(receiptOf(run({ objective: 'weird', reasons: [] })).why, 'the router\'s pick for this task');
 assert.strictEqual(receiptOf(run({}, { model: null })), null, 'nothing answered: no receipt');
 assert.strictEqual(receiptOf(null), null);
