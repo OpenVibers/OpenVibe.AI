@@ -38,6 +38,13 @@ function createVideoAnalysisStore({ db, clock = { now: () => Date.now() }, log =
 
     async function get(id) { return decode(await getRow(id)); }
 
+    // The worker may have committed its terminal row just before the restart. Never overwrite that result.
+    async function failWaiting(id, steps, error, at) {
+        const r = await db.prepare("UPDATE video_analyses SET status = 'failed', steps = ?, error_code = ?, error_detail = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status IN ('queued', 'running')")
+            .run(JSON.stringify(steps), error.code, error.detail, at, iso(clock.now()), String(id));
+        return r.changes ? get(id) : null;
+    }
+
     async function patch(id, fields) {
         const cols = { status: 'status', step: 'step', progress: 'progress', steps: 'steps', frames: 'frames', report: 'report', gaps: 'gaps', error_code: 'error_code', error_detail: 'error_detail', finished_at: 'finished_at', media_id: 'media_id' };
         const sets = []; const args = [];
@@ -58,7 +65,7 @@ function createVideoAnalysisStore({ db, clock = { now: () => Date.now() }, log =
         return base.map((s) => ({ ...s, ...(updates[s.key] || {}) }));
     }
 
-    return { ensure, get, patch, stepsWith, decode };
+    return { ensure, get, failWaiting, patch, stepsWith, decode };
 }
 
 /** A run's own folder in the work directory (server/video-analysis/index.js: <workDir>/<run id>/frame-NNN.jpg). */
