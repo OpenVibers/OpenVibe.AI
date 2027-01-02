@@ -57,7 +57,7 @@ t.test('an unknown company, and a line nobody read, say "Not checked yet"', () =
     });
     const mm = rulesFor({ slug: 'minimax/minimax-m2', providers: ['minimax'] });
     assert.strictEqual(mm.company, 'MiniMax');
-    assert.deepStrictEqual(mm.age, NC, 'MiniMax\'s page was read, but no age was found on it');
+    assert.deepStrictEqual(rulesFor({ slug: 'meta-llama/llama-3.1-8b-instant', providers: ['groq'] }).places, NC, 'this license has no checked place rule');
     assert.deepStrictEqual(rulesFor({ slug: 'acme/x' }, [entry({ may_not: [] })]).may_not, [NC]);
 });
 

@@ -25,6 +25,7 @@ const FIELDS = ['age', 'places', 'business'];
 
 // The pages, as read on 2026-12-24.
 const READ = '2026-12-24';
+const AGE_PLACES_READ = '2027-01-02';
 const P = {
     openaiTerms: 'https://openai.com/policies/row-terms-of-use/', openaiUsage: 'https://openai.com/policies/usage-policies/',
     openaiCountries: 'https://platform.openai.com/docs/supported-countries',
@@ -34,6 +35,7 @@ const P = {
     deepseekTerms: 'https://cdn.deepseek.com/policies/en-US/deepseek-terms-of-use.html',
     deepseekPlatform: 'https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html',
     mistralConsumer: 'https://legal.mistral.ai/terms/row-consumer-terms', mistralCommercial: 'https://legal.mistral.ai/terms/commercial-terms-of-service',
+    mistralPlaces: 'https://legal.mistral.ai/terms/commercial-terms-of-service/',
     mistralUsage: 'https://legal.mistral.ai/terms/usage-policy',
     llama31: 'https://www.llama.com/llama3_1/license/', llama31Use: 'https://www.llama.com/llama3_1/use-policy/',
     llama32: 'https://www.llama.com/llama3_2/license/', llama32Use: 'https://www.llama.com/llama3_2/use-policy/',
@@ -43,6 +45,7 @@ const P = {
     gptOss: 'https://huggingface.co/openai/gpt-oss-120b/blob/main/LICENSE', gptOssUse: 'https://huggingface.co/openai/gpt-oss-120b/blob/main/USAGE_POLICY',
     xaiTerms: 'https://x.ai/legal/terms-of-service', xaiUsage: 'https://x.ai/legal/acceptable-use-policy',
     minimax: 'https://platform.minimax.io/protocol/terms-of-service',
+    minimaxPrivacy: 'https://platform.minimax.io/protocol/privacy-policy',
     // Gemma 4's license link (ai.google.dev/gemma/docs/gemma_4_license) leads to Apache 2.0 on gemma.ai; Gemma's terms say
     // they cover the models in their appendix, "For Gemma 4 terms, see the Gemma 4 license".
     gemma4: 'https://gemma.ai/resources/apache-2/', gemmaTerms: 'https://gemma.ai/resources/terms/',
@@ -119,7 +122,7 @@ const COMPANIES = [
         ] },
     { id: 'deepseek', company: 'DeepSeek', pages: ['deepseek.com'], match: /^deepseek(-ai)?\//, served_by: ['deepseek'],
         age: r('Under 18 only with a legal guardian\'s consent.', P.deepseekTerms),
-        places: r('It names no countries, but not in or for a country under full sanctions, and it may not be offered everywhere.', P.deepseekPlatform),
+        places: r('Not for use in or for a country subject to comprehensive sanctions under applicable law; its API terms do not name individual countries.', P.deepseekPlatform, AGE_PLACES_READ),
         business: r('For developers, alone or for a company.', P.deepseekPlatform),
         may_not: [
             r('No sexual chatbots.', P.deepseekTerms),
@@ -127,7 +130,7 @@ const COMPANIES = [
         ] },
     { id: 'mistral', company: 'Mistral AI', pages: ['mistral.ai'], match: /^mistral(ai)?\//, served_by: ['mistral'],
         age: r('13 or older, with a parent\'s permission where the law asks for it.', P.mistralConsumer),
-        places: null,
+        places: r('Its commercial terms exclude customers and personnel based in regions fully sanctioned or embargoed by the EU, US or Singapore. Examples on Sep 25, 2026: Cuba, Iran, North Korea, Syria, Crimea, Donetsk and Luhansk.', P.mistralPlaces, AGE_PLACES_READ),
         business: r('Businesses sign its commercial terms; people use its consumer terms.', P.mistralCommercial),
         may_not: [r('No weapons development, military or warfare content.', P.mistralUsage)] },
     { id: 'meta-llama-3.1', company: 'Meta', pages: ['llama.com'], match: llama('3.1'), open: true,
@@ -163,9 +166,12 @@ const COMPANIES = [
         ...FREE_LICENSE('MIT', P.bge, 'Private or business: its card says the models may be used commercially, free of charge.'),
         may_not: [r('Its license adds no use bans; keep its license notice.', P.bge)] },
     { id: 'minimax', company: 'MiniMax', pages: ['minimax.io'], match: /^minimax(ai)?\//, served_by: ['minimax'],
-        age: null, places: null,
+        age: r('Its terms require legal capacity to contract; under 18 requires guardian consent before use.', P.minimax, AGE_PLACES_READ),
+        places: r('Not for those based, operating or living in fully sanctioned regions. Examples in its Dec 20, 2026 terms: Iran, Cuba, North Korea, Syria, Crimea/Sevastopol, Donetsk and Luhansk.', P.minimax, AGE_PLACES_READ),
         business: r('Accounts must pass its real-name check.', P.minimax),
         may_not: [
+            // A separate rule and source: guardian consent is not permission for under-16s.
+            r('Under 16 must not use the Open Platform, under its privacy policy.', P.minimaxPrivacy, AGE_PLACES_READ),
             r('Not to use it or its answers to improve any other AI model.', P.minimax),
             r('Not to run nuclear plants, air traffic control or life support.', P.minimax),
         ] },
