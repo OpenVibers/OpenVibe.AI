@@ -1228,6 +1228,37 @@ async function liveRents(h, id) {
     return h.db.prepare("SELECT * FROM gpu_instances WHERE own_endpoint_id = ? AND status IN ('starting', 'running', 'stopping')").all(id);
 }
 
+t.test('ready-before-launch-link: an already running rent stays linked and running', async () => {
+    const billing = await fakeBilling();
+    const m = marketplace(billing);
+    const h = await billingHarness(m);
+    const launch = h.gpus.launchSpec;
+    try {
+        await setGpus(h);
+        const created = await request(h.base, 'POST', '/api/v1/own-endpoints', { tok: userToken(), body: { model: 'deepseek-r1-32b' } });
+        assert.strictEqual(created.status, 201, created.text);
+        const id = created.body.endpoint.id;
+        const read = () => h.db.prepare('SELECT status, instance_id, started_at, ready_at, url FROM own_endpoints WHERE id = ?').get(id);
+        let ready;
+        h.gpus.launchSpec = async (...args) => {
+            const result = await launch(...args);
+            // Run the real readiness pass before the caller gets the marketplace result.
+            now += 60_000;
+            await h.gpus.tick();
+            ready = await read();
+            now += 1000;
+            return result;
+        };
+        const pass = await h.ownEndpoints.tick();
+        assert.strictEqual(ready.status, 'running');
+        assert.ok(ready.instance_id && ready.ready_at && ready.url);
+        assert.deepStrictEqual(await read(), ready, 'the later link must not stop or re-date this rent');
+        assert.strictEqual(pass.started, 1);
+        assert.deepStrictEqual((await liveRents(h, id)).map(r => r.id), [ready.instance_id]);
+        assert.strictEqual(billing.settlements.size, 0);
+    } finally { h.gpus.launchSpec = launch; await h.stop(); await billing.close(); }
+});
+
 t.test('stopped while the GPU is being rented: the new rent is given back and the hold settles for the seconds it ran', async () => {
     const billing = await fakeBilling();
     const m = marketplace(billing);
