@@ -70,6 +70,17 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         return out;
     }
 
+    /**
+     * Whether the person's yes for this service is there now, read from the table, never the cache. A run admitted on the
+     * yes that waited in the queue asks this right before it starts: a yes taken back while it waited stops it uncharged.
+     * A failed read throws, so it fails the run, never lets it spend.
+     */
+    async function allows(subject, service) {
+        if (!SUBJECT_RE.test(String(subject || '')) || !SERVICE_RE.test(String(service || ''))) return false;
+        const row = await db.prepare('SELECT 1 AS ok FROM spend_consents WHERE subject = ? AND service = ?').get(subject, service);
+        return Boolean(row);
+    }
+
     async function list(subject) {
         if (!SUBJECT_RE.test(String(subject || ''))) return [];
         const rows = await db.prepare('SELECT subject, service, task_cap_nano, day_cap_nano, created_at, updated_at FROM spend_consents WHERE subject = ? ORDER BY service').all(subject);
@@ -229,7 +240,7 @@ function createSpendConsents({ db, clock = { now: () => Date.now() } }) {
         await addTaskSpendNano(jti, subject, service, nano);
     }
 
-    return { get, list, put, remove, taskSpent, addTaskSpend, addTaskSpendNano, spendFromHold, daySpent, admit, settle, settleHeld, taskCapError, dayCapError };
+    return { get, allows, list, put, remove, taskSpent, addTaskSpend, addTaskSpendNano, spendFromHold, daySpent, admit, settle, settleHeld, taskCapError, dayCapError };
 }
 
 module.exports = { createSpendConsents, SERVICES, NANO_PER_VIBE, DEFAULT_CAP_VIBES, MAX_CAP_VIBES, MAX_DAY_CAP_VIBES };
