@@ -1,4 +1,5 @@
 'use strict';
+const { closeFixtureServer } = require('./helpers/waits');
 // Abuse review queue (plan item 120): throttle/rate events used to exist only as audit rows an operator
 // could read. Now each distinct signal opens a case in abuse_review_cases, repeat events fold into the
 // open case, and an operator disposition (acknowledged|dismissed|escalated, with by/at/note) closes it —
@@ -151,7 +152,7 @@ t.test('the console routes list cases and record a disposition under the write c
         assert.strictEqual(disposed.status, 'escalated');
         assert.strictEqual(disposed.note, 'hosting ASN pattern');
     } finally {
-        await new Promise((resolve) => server.close(resolve));
+        await closeFixtureServer(server);
     }
 });
 
@@ -205,7 +206,7 @@ t.test('a disposition from Exchange names the owner it verified, and only Exchan
         assert.strictEqual(gpu.status, 403);
         assert.strictEqual((await gpu.json()).code, 'gpu.owner_only');
     } finally {
-        await new Promise((resolve) => server.close(resolve));
+        await closeFixtureServer(server);
     }
 });
 
