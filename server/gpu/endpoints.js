@@ -436,8 +436,10 @@ function createOwnEndpoints({ db, gpus, credits, priceBook = null, config = null
             return res;
         }
         const inst = res.instance;
-        const linked = await db.prepare(`UPDATE own_endpoints SET instance_id = ?, error = NULL, started_at = ?, updated_at = ? WHERE id = ? AND status = 'starting'`)
-            .run(String(inst.id), at(now()), at(now()), row.id);
+        // ready() can link this rent before launchSpec returns. Keep its start time and never revive a stop.
+        const linked = await db.prepare(`UPDATE own_endpoints SET instance_id = ?, error = NULL, started_at = COALESCE(started_at, ?), updated_at = ?
+            WHERE id = ? AND (status = 'starting' OR (status = 'running' AND instance_id = ?))`)
+            .run(String(inst.id), at(now()), at(now()), row.id, String(inst.id));
         if (changed(linked)) return res;
         // Stopped while it was rented: keep the instance on the row (so its seconds settle), then give it back.
         await db.prepare('UPDATE own_endpoints SET instance_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ? AND instance_id IS NULL')
