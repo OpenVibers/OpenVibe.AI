@@ -109,7 +109,7 @@ function createResearch({ config = {}, store, llm, sources, reader, clock = { no
             check();
             if (overBudget()) { budgetGap = true; return; }
             try {
-                const notes = await llm.call({ routeKey: 'default.json', ...prompts.readPagePrompt({ question, questions, page: { title: r.title, url: r.final_url || r.url, site: r.site, published: r.published, text: texts.get(r.id) } }), schema: PAGE_READ_OUTPUT, schemaName: 'research_page', maxTokens: Math.min(1400, maxOut), signal: ctx.signal, ctx });
+                const notes = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, ...prompts.readPagePrompt({ question, questions, page: { title: r.title, url: r.final_url || r.url, site: r.site, published: r.published, text: texts.get(r.id) } }), schema: PAGE_READ_OUTPUT, schemaName: 'research_page', maxTokens: Math.min(1400, maxOut), signal: ctx.signal, ctx });
                 addCall(notes);
                 const j = notes.json || {};
                 r.relevant = j.relevant !== false;
@@ -170,7 +170,7 @@ function createResearch({ config = {}, store, llm, sources, reader, clock = { no
     async function choosePages({ question, questions, sources: readable, limit, ctx = {}, warnings = [], addCall = () => {} }) {
         let chosen = [];
         try {
-            const pick = await llm.call({ routeKey: 'default.json', ...prompts.choosePagesPrompt({ question, questions, limit: limit + 2, sources: readable.slice(0, 70) }), schema: PAGES_OUTPUT, schemaName: 'research_pages', maxTokens: Math.min(1800, maxOut), signal: ctx.signal, ctx });
+            const pick = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, ...prompts.choosePagesPrompt({ question, questions, limit: limit + 2, sources: readable.slice(0, 70) }), schema: PAGES_OUTPUT, schemaName: 'research_pages', maxTokens: Math.min(1800, maxOut), signal: ctx.signal, ctx });
             addCall(pick);
             for (const p of (pick.json && pick.json.pages) || []) {
                 // A model may only choose what the search found: a URL that is not in the list is never read.
@@ -225,7 +225,7 @@ function createResearch({ config = {}, store, llm, sources, reader, clock = { no
             // 1. Plan
             row = await step(row, 'plan', 'running', { detail: 'writing the questions an expert would ask', progress: 0.03 });
             check();
-            const plan = await llm.call({ routeKey: 'default.json', ...prompts.researchPlanPrompt({ question, depth }), schema: PLAN_OUTPUT, schemaName: 'research_plan', maxTokens: Math.min(1200, maxOut), signal: ctx.signal, ctx });
+            const plan = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, ...prompts.researchPlanPrompt({ question, depth }), schema: PLAN_OUTPUT, schemaName: 'research_plan', maxTokens: Math.min(1200, maxOut), signal: ctx.signal, ctx });
             addCall('plan', plan);
             const questions = (plan.json.questions || []).slice(0, 9).map((q, i) => ({ key: oneLine(q.key || `q${i + 1}`, 40), question: oneLine(q.question, 400) })).filter((q) => q.question);
             if (!questions.length) questions.push({ key: 'answer', question });

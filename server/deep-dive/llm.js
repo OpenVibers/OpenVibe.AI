@@ -11,6 +11,7 @@
  */
 const { AiError, parseJsonLoose, sha256 } = require('../util');
 const schemas = require('../schemas');
+const latency = require('../latency');
 const { createSpendCap, bothRoutes, tokensAtMost } = require('../providers/spend-cap');
 const { schemaInstruction } = require('../providers/common');
 
@@ -52,7 +53,7 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
     }
 
     /**
-     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, retry, prefer, exclude, maxCostUsd })
+     * call({ routeKey, system, user, image, schema, schemaName, maxTokens, temperature, signal, ctx, retry, prefer, exclude, maxCostUsd, options })
      * pinFallback (plan 210, behind AI_SEARCH_PIN_FALLBACK): a write step on a route that pins a model which failed for a
      * pool or model reason asks the route's other models once (ctx.pinFallback), while stillWanted() says yes. With
      * retry: false the caller owns that retry instead: its own second write passes pinFallbackAfter (the first's error).
@@ -106,13 +107,20 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
         return true;
     }
 
-    async function callOnce({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, exclude = null, maxCostUsd = null, money = null, before = null }) {
+    async function callOnce({ routeKey = 'default.json', system, user, image = null, schema = null, schemaName = 'result', maxTokens = 3000, temperature = 0.3, signal = null, ctx = {}, retry = true, prefer = null, exclude = null, maxCostUsd = null, options = {}, money = null, before = null }) {
         money = money || createSpendCap(maxCostUsd, { images: image ? 1 : 0 });
         // before: what the first ask of this call left (the second ask is this function again, with retry false).
         const so = before || { offers: [], tokensIn: 0, tokensOut: 0 };
         const excludeOffers = [...(Array.isArray(ctx.excludeOffers) ? ctx.excludeOffers : []), ...(Array.isArray(exclude) ? exclude : [])].map(String);
         let route;
         try { route = await routeFor(routeKey); } catch (err) { throw withSpend(err, money, so, []); }
+        // Queued callers can give this same route the background wait without changing its key, pin or accounting.
+        // Do not shorten a caller that already asked for a slower class.
+        const background = options && options.latency === 'background';
+        if (background) {
+            const baseClass = latency.resolve(latency.ofRoute(route), latency.isClass(ctx.latencyClass) ? ctx.latencyClass : null).class;
+            ctx = { ...ctx, latencyClass: latency.resolve(baseClass, 'background').class };
+        }
         const req = {
             system: system ? [{ text: system, cache: true }] : [],
             messages: [{ role: 'user', content: user }],
@@ -123,7 +131,7 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             // A soft preference for one offer (provider/model): the pool honours it when it is healthy, within the
             // price ceiling and able to do the job, and says so; otherwise it picks as usual (providers/task.js).
             ...(prefer ? { prefer } : {}),
-            timeoutMs: route.timeout_ms || 90000,
+            timeoutMs: background ? Math.max(Number(route.timeout_ms) || 0, latency.timeoutMs(ctx.latencyClass)) : (route.timeout_ms || 90000),
             cacheKey: null,
         };
         // The most this ask can read. The schema is counted as it is sent beside the words (a strict one is written out up to
@@ -160,7 +168,7 @@ function createLlm({ registry, pool, config = {}, log = console, clock = { now: 
             const avoidOffers = [...(ctx.avoidOffers || []), ...(offer ? [offer] : [])];
             const again = await callOnce({
                 routeKey, system, user: `${user}\n\nYour previous answer was not valid (${problem.slice(0, 400)}). Answer again with only the JSON object the instructions name, nothing before or after it.`,
-                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer, exclude, money, before: wrote,
+                image, schema, schemaName, maxTokens, temperature: 0.1, signal, ctx: { ...ctx, avoidOffers }, retry: false, prefer, exclude, options, money, before: wrote,
             });
             return again;
         }

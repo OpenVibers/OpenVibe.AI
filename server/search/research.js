@@ -169,7 +169,7 @@ function createResearch({ db, search, llm = null, keys = null, now = () => Date.
         await stillOpen(r);
         // A write step's second try on the route's other models (pinFallback) is made only while the run is still
         // open: main's stillOpen throws for a cancelled, ended or deleted run, and llm.call counts a throw as no.
-        const out = await llm.call({ routeKey: 'default.json', temperature: 0.2, prefer: WRITE_PREFER, ...req, ...(req.pinFallback ? { stillWanted: () => stillOpen(r).then(() => true) } : {}) });
+        const out = await llm.call({ routeKey: 'default.json', options: { latency: 'background' }, temperature: 0.2, prefer: WRITE_PREFER, ...req, ...(req.pinFallback ? { stillWanted: () => stillOpen(r).then(() => true) } : {}) });
         await addCost(r, Number(out.cost_usd) || 0);
         return out.json;
     }
