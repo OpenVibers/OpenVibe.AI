@@ -14,6 +14,8 @@ const owner = 'usr_01J8Z3Q4R5S6T7V8W9X0Y1Z2A1';
 const machine = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D1';
 const ANSWER_MS = 800;
 let answerMs = ANSWER_MS;   // how long the machine takes to answer the person's prompt
+let verificationMs = 0;
+let verificationAborts = 0;
 let ignoreStop = false;     // a machine that answers whatever its call's signal says: at once after an abort
 let onPrompt = null;        // called when the person's prompt reaches the machine
 let h, real, quick, route;
@@ -21,10 +23,21 @@ const seen = [];   // each prompt the machine got: { signal, aborted, answered }
 
 const offer = { offer_id: `ai:${machine}`, machine_id: machine, owner, models: ['slow-model'], hours: { start: '00:00', end: '00:00', tz: 'UTC' },
     concurrency: 4, price: { in_per_million: 0, out_per_million: 0 }, audience: 'everyone', group: null, ready: true, health: { status: 'up' } };
+let offered = offer;
 
 const machines = { enabled: true, chat: async (req) => {
     const said = req.messages.at(-1).content;
-    // Canaries answer at once, so only the person's prompt is slow.
+    // Normally canaries answer at once. The cold-verification test holds the dummy reply.
+    if (verificationMs && (said.includes('OPENVIBE-CANARY') || said.includes('17 + 25') || said.includes('canary-ok'))) {
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(resolve, verificationMs);
+            req.signal.addEventListener('abort', () => {
+                clearTimeout(timer);
+                verificationAborts++;
+                reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            }, { once: true });
+        });
+    }
     if (said.includes('OPENVIBE-CANARY')) return { text: 'OPENVIBE-CANARY-7F3A', model: req.model, usage: { input: 1, output: 1 } };
     if (said.includes('17 + 25')) return { text: '42', model: req.model, usage: { input: 1, output: 1 } };
     if (said.includes('canary-ok')) return { text: 'canary-ok', model: req.model, usage: { input: 1, output: 1 } };
@@ -60,7 +73,7 @@ t.test('boot: a community machine that answers in 0.8 s, a quick network provide
         fetchImpl: async (url) => {
             const asked = new URL(String(url));
             if (asked.pathname === '/internal/identity/resolve') return { ok: true, json: async () => ({ subject: { id: asked.searchParams.get('subject_id') } }) };
-            return { ok: true, json: async () => ({ offers: [offer] }) };
+            return { ok: true, json: async () => ({ offers: [offered] }) };
         } });
     const p = await request(h.base, 'POST', '/api/v1/providers', { tok: admin, body: { key: 'quick', kind: 'http', auth_mode: 'none', base_url: quick.url, capabilities: ['chat', 'generate'], timeout_ms: 2000 } });
     assert.strictEqual(p.status, 201, p.text);
@@ -208,6 +221,34 @@ t.test('measured slow, but the network cannot take the run: the machine keeps it
         assert.strictEqual(await usageOf('alone-1'), 1);
     } finally {
         await request(h.base, 'POST', '/api/v1/providers/quick/enable', { tok: admin });
+    }
+});
+
+t.test('cold verification is bounded while someone waits, and a later verified answer still works', async () => {
+    const coldMachine = 'dev_01J8Z3Q4R5S6T7V8W9X0Y1Z2D2';
+    // Give this case its own synthetic offer; earlier warm samples/verification are unchanged.
+    offered = { ...offer, machine_id: coldMachine, offer_id: `ai:${coldMachine}` };
+    const calls = quick.calls;
+    const prompts = seen.length;
+    verificationMs = 800;
+    try {
+        await new Promise((resolve) => setTimeout(resolve, 5)); // the fixture's 1 ms offer snapshot
+        const r = await ask('cold-wait');
+        assert.strictEqual(r.provider, 'quick', 'a cold verification must not hold the waiting person');
+        assert.strictEqual(verificationAborts, 1, 'the unfinished verification received the cut');
+        assert.strictEqual(seen.length, prompts, 'no unverified prompt went to the machine');
+        assert.strictEqual(quick.calls, calls + 1);
+        const state = await h.db.prepare('SELECT status FROM community_offers WHERE machine_id = ?').get(coldMachine);
+        assert.notStrictEqual(state?.status, 'verified', 'the cut cannot be evidence of verification');
+        assert.notStrictEqual(state?.status, 'failed', 'a deliberate wait limit is not a failed verification');
+        verificationMs = 0;
+        const r2 = await ask('cold-verified', { latencyClass: 'background' });
+        assert.match(r2.provider, /^community:/, 'the full later verification is still required and can complete');
+        assert.strictEqual(seen.length, prompts + 1);
+        assert.strictEqual((await h.db.prepare('SELECT status FROM community_offers WHERE machine_id = ?').get(coldMachine)).status, 'verified');
+    } finally {
+        verificationMs = 0;
+        offered = offer;
     }
 });
 
