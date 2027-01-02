@@ -555,23 +555,36 @@ function createDeepDive({ config = {}, db, clock = { now: () => Date.now() }, lo
      * and its dive never end apart. → the ended row, or null when it was not a waiting dive.
      */
     async function runInterrupted(runRow) {
-        if (!runRow || runRow.status !== 'failed' || !['design.deep_dive', 'research.deep_dive'].includes(runRow.workflow_key)) return null;
+        if (!runRow || runRow.status !== 'failed') return null;
+        return endWithoutWorker(runRow, 'run.interrupted', 'the service restarted while this run was in progress');
+    }
+
+    // Only called when runs.markCancelled claimed a queued run. Its worker never took the row; close it and
+    // enqueue the existing notice inside the cancel transaction, as on interrupted recovery.
+    async function runCancelled(runRow) {
+        if (!runRow || runRow.status !== 'cancelled') return null;
+        return endWithoutWorker(runRow, 'run.cancelled', 'cancelled by caller');
+    }
+
+    async function endWithoutWorker(runRow, defaultCode, defaultDetail) {
+        if (!['design.deep_dive', 'research.deep_dive'].includes(runRow.workflow_key)) return null;
+        const status = runRow.status;
         const row = await store.get(runRow.id);
         if (!row || !['queued', 'running', 'choosing'].includes(row.status)) return null;
         const at = iso(runRow.finished_at || clock.now());
-        const steps = (row.steps || []).map((x) => (x.status === 'running' ? { ...x, status: 'failed', finished_at: at } : x));
-        const error = { code: runRow.error_code || 'run.interrupted', detail: String(runRow.error_detail || 'the service restarted while this run was in progress').slice(0, 500) };
-        const ended = await store.endWaiting(row.id, { status: 'failed', steps, errorCode: error.code, errorDetail: error.detail, finishedAt: at });
+        const steps = (row.steps || []).map((x) => (x.status === 'running' ? { ...x, status: status === 'cancelled' ? 'skipped' : 'failed', finished_at: at } : x));
+        const error = { code: runRow.error_code || defaultCode, detail: String(runRow.error_detail || defaultDetail).slice(0, 500) };
+        const ended = await store.endWaiting(row.id, { status, steps, errorCode: error.code, errorDetail: error.detail, finishedAt: at });
         if (!ended || ended.kind === 'research') return ended;
         await events.deepDiveUpdated({
-            runId: ended.run_id || ended.id, deepDiveId: ended.id, status: 'failed', step: ended.step, progress: ended.progress, steps: ended.steps, depth: ended.depth,
+            runId: ended.run_id || ended.id, deepDiveId: ended.id, status, step: ended.step, progress: ended.progress, steps: ended.steps, depth: ended.depth,
             requester: runRow.requester_type ? { type: runRow.requester_type, id: runRow.requester_id } : null, on_behalf_of: ended.owner || null,
             url: `https://openvibe.exchange/deep-dive/${ended.run_id || ended.id}`, error,
         });
         return ended;
     }
 
-    return { run, runInterrupted, depths, researchDepths: general.depths, priceOf, limitOf, siteLimitOf, store, capture, mediaStore, sources, general };
+    return { run, runInterrupted, runCancelled, depths, researchDepths: general.depths, priceOf, limitOf, siteLimitOf, store, capture, mediaStore, sources, general };
 }
 
 function capidSafe(n, j) { return `${n + 1}_${j + 1}`; }

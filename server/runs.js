@@ -195,7 +195,7 @@ function routePinRequest(value, principal, wf, internal = false) {
     return { provider, model };
 }
 
-function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null, onInterrupted = null }) {
+function createRuns({ choices = null, spendConsents = null, db, registry, engine, cache, quotas, config, clock = { now: () => Date.now() }, log = console, userModules = null, credentials = null, preferences: personPreferences = null, tiers = null, projectSecrets = null, pool = null, runBudgets = null, credits = null, community = null, presets = null, receipts = null, abuse = null, webhooks = null, batchWaiting = null, batch = null, ownerConfig = null, caps = null, shadowLineage = null, onInterrupted = null, onQueuedCancelled = null }) {
     // The owner's economy switches (server/owner-config.js). An unconfigured kind keeps its old
     // behaviour (ECONOMY_DEFAULTS), so this only ever turns a way of paying less off.
     const economyConfig = ownerConfig || (() => { try { return require('./owner-config').createOwnerConfig({ db, registry, clock }); } catch { return null; } })();
@@ -2420,7 +2420,17 @@ function createRuns({ choices = null, spendConsents = null, db, registry, engine
     /** The run is cancelled: a batch wait ends (its tier hold goes back), a queued or running run stops. */
     async function markCancelled(id, detail) {
         const h = inflight.get(id);
-        const r = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = ?, finished_at = ? WHERE id = ? AND status IN ('queued', 'running')").run(detail, iso(clock.now()), id);
+        const r = await db.tx(async () => {
+            // Claim the actual queued state, not the status read before the batch lookup. No worker will end a
+            // queued run's own records, so that terminal write and its notice must commit with the run's end.
+            const at = iso(clock.now());
+            const queued = await db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = ?, finished_at = ? WHERE id = ? AND status = 'queued'").run(detail, at, id);
+            if (queued.changes) {
+                if (onQueuedCancelled) await onQueuedCancelled(await getRow(id));
+                return queued;
+            }
+            return db.prepare("UPDATE runs SET status = 'cancelled', error_code = 'run.cancelled', error_detail = ?, finished_at = ? WHERE id = ? AND status = 'running'").run(detail, at, id);
+        });
         if (!r.changes && TERMINAL.has((await getRow(id))?.status))
             throw new AiError(409, 'run.terminal', 'the run already finished');
         // An item that is being sent (it has its provider batch already) stays: the provider may take it.
