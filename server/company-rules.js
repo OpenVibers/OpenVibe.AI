@@ -16,8 +16,8 @@
  * the same model run by another company is "Not checked yet" until its license is read. A closed model's company rules
  * hold wherever it is offered, except for a model marked open and for the company's own open models (`open_models`:
  * OpenAI's gpt-oss and Whisper), which hold only on the company's own service (`served_by`) until their license is read.
- * A license that has been read is its own entry (`open: true`), placed before its company's: the first match wins, so
- * gpt-oss follows its Apache 2.0 license and usage policy, whoever runs it.
+ * The first applicable matching entry wins. gpt-oss follows its license wherever it runs; DeepSeek and Mistral's
+ * own service terms come first, and a verified weight license follows when those terms do not hold.
  * Model sync never marks a row open_weights, so an open model is known by its slug here, not by that mark alone.
  */
 const NOT_CHECKED = 'Not checked yet';
@@ -54,8 +54,8 @@ const P = {
 };
 const r = (says, source, read_on = READ) => ({ says, source, read_on });
 // A license that sets no age, no place and no business rule says so, each line with its own page.
-const FREE_LICENSE = (name, page, business = `Private or business, under the ${name} license.`) => ({
-    age: r(`Its license (${name}) sets no age.`, page), places: r(`Its license (${name}) sets no place.`, page), business: r(business, page),
+const FREE_LICENSE = (name, page, business = `Private or business, under the ${name} license.`, read_on = READ) => ({
+    age: r(`Its license (${name}) sets no age.`, page, read_on), places: r(`Its license (${name}) sets no place.`, page, read_on), business: r(business, page, read_on),
 });
 
 const LLAMA_WHO = (license) => ({
@@ -69,6 +69,63 @@ const LLAMA_NOT = (use) => [r('Not for military, warfare, nuclear or spying uses
 const llama = (v) => new RegExp(`^meta(-llama)?/(meta-)?llama-?${v.replace('.', '\\.')}(?![0-9])`);
 // Llama 3.2's and Llama 4's use policies: their multimodal models' rights are not granted to people or companies based in the EU.
 const LLAMA_EU = (use) => r('Its picture-reading models are not licensed to people or companies based in the EU (people using a product built on them may).', use);
+
+// Read these exact weight releases on 2027-01-02. Do not match a family or future revision by prefix:
+// DeepSeek V3 has a separate model license, the R1 distills retain base-model terms, and Mistral has
+// other open-weight licenses (e.g. Large 4, Medium 3.5, Codestral). Unknowns stay Not checked yet.
+const WEIGHTS_READ = '2027-01-02';
+const deepseekCard = (model) => 'https://huggingface.co/deepseek-ai/' + model + (model === 'DeepSeek-V3.2-Speciale' ? '' : '/blob/main/LICENSE');
+const mistralCard = (model) => 'https://huggingface.co/mistralai/' + model;
+const mistralDoc = (model) => 'https://docs.mistral.ai/models/' + model;
+const exactModel = (org, models) => new RegExp('^' + org + '/(?:' + models.map(m => m.toLowerCase().replace(/\./g, '\\.')).join('|') + ')$');
+function weightLicense(id, company, org, models, license, page, pages) {
+    return { id, company, pages, match: exactModel(org, models), open: true,
+        ...FREE_LICENSE(license, page, undefined, WEIGHTS_READ),
+        may_not: [r('Its license adds no use bans; keep its license notice.', page, WEIGHTS_READ)] };
+}
+const deepseekWeights = [
+    'DeepSeek-R1', 'DeepSeek-R1-0528', 'DeepSeek-V3.1', 'DeepSeek-V3.1-Terminus',
+    'DeepSeek-V3.2', 'DeepSeek-V3.2-Exp', 'DeepSeek-V3.2-Speciale',
+    'DeepSeek-V4-Flash', 'DeepSeek-V4-Flash-0731', 'DeepSeek-V4-Pro', 'DeepSeek-V4-Pro-0813',
+    'DeepSeek-V4.1-Flash', 'DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash-1214',
+].map(model => weightLicense('deepseek-weight-' + model.toLowerCase(), 'DeepSeek', 'deepseek(?:-ai)?',
+    [model], 'MIT', deepseekCard(model), ['huggingface.co/deepseek-ai/']));
+// The maker's API docs (https://api-docs.deepseek.com/quick_start/pricing/) identify the Flash alias as
+// the 1214 release today. The two dated provider aliases are also identified in the catalogue's pricebook fixtures.
+deepseekWeights.push(
+    weightLicense('deepseek-weight-flash-alias', 'DeepSeek', 'deepseek(?:-ai)?', ['deepseek-flash'],
+        'MIT', deepseekCard('DeepSeek-V4.1-Flash-1214'), ['huggingface.co/deepseek-ai/']),
+    weightLicense('deepseek-weight-flash-dated', 'DeepSeek', 'deepseek(?:-ai)?', ['deepseek-v4-flash-20260423'],
+        'MIT', deepseekCard('DeepSeek-V4-Flash'), ['huggingface.co/deepseek-ai/']),
+    weightLicense('deepseek-weight-flash-1017-dated', 'DeepSeek', 'deepseek(?:-ai)?', ['deepseek-v4.1-flash-20261017'],
+        'MIT', deepseekCard('DeepSeek-V4.1-Flash-1017'), ['huggingface.co/deepseek-ai/']),
+);
+const mistralWeights = [
+    'Mistral-7B-v0.1', 'Mistral-7B-Instruct-v0.1', 'Mistral-7B-Instruct-v0.2', 'Mistral-7B-v0.3', 'Mistral-7B-Instruct-v0.3',
+    'Mixtral-8x7B-v0.1', 'Mixtral-8x7B-Instruct-v0.1', 'Mixtral-8x22B-v0.1', 'Mixtral-8x22B-Instruct-v0.1',
+    'Mistral-Nemo-Base-2407', 'Mistral-Nemo-Instruct-2407', 'Mistral-Small-24B-Instruct-2501',
+    'Mistral-Small-3.1-24B-Instruct-2503', 'Mistral-Small-3.2-24B-Instruct-2506', 'Mistral-Small-4-119B-2603',
+    'Pixtral-12B-2409', 'Magistral-Small-2506', 'Magistral-Small-2509', 'Devstral-Small-2505', 'Devstral-Small-2507',
+    'Devstral-Small-2-24B-Instruct-2512', 'Mistral-Large-3-675B-Instruct-2512',
+    'Ministral-3-3B-Instruct-2512', 'Ministral-3-8B-Instruct-2512', 'Ministral-3-14B-Instruct-2512',
+].map(model => weightLicense('mistral-weight-' + model.toLowerCase(), 'Mistral AI', 'mistral(?:ai)?',
+    [model], 'Apache 2.0', mistralCard(model), ['huggingface.co/mistralai/']));
+// Versioned service aliases explicitly listed on the maker's model cards. No rolling "-latest" aliases.
+for (const [alias, model] of [
+    ['open-mistral-nemo-2407', 'mistral-nemo-12b-24-07'],
+    ['mistral-small-2506', 'mistral-small-3-2-25-06'],
+    ['mistral-small-2603', 'mistral-small-4-0-26-03'],
+    ['mistral-large-2512', 'mistral-large-3-25-12'],
+    ['labs-devstral-small-2512', 'devstral-small-2-25-12'],
+    ['ministral-3b-2512', 'ministral-3-3b-25-12'],
+    ['ministral-8b-2512', 'ministral-3-8b-25-12'],
+    ['ministral-14b-2512', 'ministral-3-14b-25-12'],
+]) mistralWeights.push(weightLicense('mistral-alias-' + alias, 'Mistral AI', 'mistral(?:ai)?',
+    [alias], 'Apache 2.0', mistralDoc(model), ['mistral.ai']));
+// Chutes' model documentation names this exact catalogue slug as a mirror of Mistral's Nemo weights:
+// https://chutes.ai/docs/models/chutes-unsloth-mistral-nemo-instruct-2407-tee
+mistralWeights.push(weightLicense('mistral-nemo-chutes-mirror', 'Mistral AI', 'unsloth',
+    ['Mistral-Nemo-Instruct-2407-TEE'], 'Apache 2.0', mistralCard('Mistral-Nemo-Instruct-2407'), ['huggingface.co/mistralai/']));
 
 /** The companies' rules. `pages` are the company's own sites: a line's page must be on one of them. */
 const COMPANIES = [
@@ -125,11 +182,13 @@ const COMPANIES = [
             r('No sexual chatbots.', P.deepseekTerms),
             r('Answers used for decisions about people must be reviewed by a person.', P.deepseekTerms),
         ] },
+    ...deepseekWeights,
     { id: 'mistral', company: 'Mistral AI', pages: ['mistral.ai'], match: /^mistral(ai)?\//, served_by: ['mistral'],
         age: r('13 or older, with a parent\'s permission where the law asks for it.', P.mistralConsumer),
         places: null,
         business: r('Businesses sign its commercial terms; people use its consumer terms.', P.mistralCommercial),
         may_not: [r('No weapons development, military or warfare content.', P.mistralUsage)] },
+    ...mistralWeights,
     { id: 'meta-llama-3.1', company: 'Meta', pages: ['llama.com'], match: llama('3.1'), open: true,
         ...LLAMA_WHO(P.llama31), may_not: LLAMA_NOT(P.llama31Use) },
     { id: 'meta-llama-3.2', company: 'Meta', pages: ['llama.com'], match: llama('3.2'), open: true,
@@ -228,7 +287,7 @@ function isOpen(c, slug, openWeights) {
 function holds(c, slug, openWeights, providers) {
     if (c.open) return true;
     const ownService = Array.isArray(c.served_by) && providers.length > 0 && providers.every((p) => c.served_by.includes(p));
-    // Every model of the company is open (DeepSeek, Mistral, MiniMax): its service terms hold only on its service.
+    // A company's service-only terms hold only on that service, not on another company's offers.
     if (c.served_by && !c.open_models) return ownService;
     // A closed company's open model (by its slug, or a row marked open): another company runs it under its license.
     if (isOpen(c, slug, openWeights)) return ownService;
@@ -238,14 +297,14 @@ function holds(c, slug, openWeights, providers) {
 /** A model's rules, by its catalog slug and the providers of its offers. A company nobody has read: "Not checked yet". */
 function rulesFor({ slug, open_weights: openWeights = false, providers = [], own = false } = {}, table = COMPANIES) {
     const s = String(slug || '').toLowerCase();
-    const c = table.find((x) => x.match.test(s)) || null;
-    const entry = c && holds(c, s, Boolean(openWeights), providers) ? c : null;
+    const matches = table.filter((x) => x.match.test(s));
+    const entry = matches.find((c) => holds(c, s, Boolean(openWeights), providers)) || null;
     return {
         company: entry ? entry.company : null,
         age: copy(entry && entry.age), places: copy(entry && entry.places), business: copy(entry && entry.business),
         may_not: entry && entry.may_not.length ? entry.may_not.map(copy) : [notChecked()],
         // The same open-model test as the terms: Whisper or gpt-oss run by another company is open even with no mark.
-        key: keyOf(isOpen(c, s, openWeights), Boolean(own)),
+        key: keyOf(Boolean(openWeights) || matches.some((c) => isOpen(c, s, openWeights)), Boolean(own)),
     };
 }
 
