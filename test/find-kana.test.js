@@ -17,6 +17,9 @@ const PAGES = {
     // Katakana only: the boot's name, its colour and where it is sold. No price, no day.
     'https://www.instagram.com/p/JpPremium1/': ['timberland_jp on Instagram', 'ティンバーランドの定番、6インチ・プレミアム・ウォータープルーフブーツ。ウィートヌバックの新色が店頭に並びました。'],
     'https://blog.example.jp/boots/premium': ['冬の定番ブーツ', 'ティンバーランドの6インチ・プレミアム・ウォータープルーフブーツを一ヶ月履いてみました。雪の日でも足が濡れません。'],
+    // Local-script-only fixture pages: no number, price, or Latin brand in either title or body.
+    'https://fixture.example/ko/boots': ['신상품', '팀버랜드 부츠'],
+    'https://fixture.example/th/boots': ['สินค้าใหม่', 'ทิมเบอร์แลนด์ บู๊ทส์'],
     // Katakana too, of another boot: the Sonic one.
     'https://www.instagram.com/p/JpSonic1/': ['timberland_jp on Instagram', 'ソニック35周年。ソニック × ティンバーランドの6インチブーツが登場。抽選の詳細はプロフィールのリンクから。'],
     // Katakana of words with the outline of the name's, and other vowels: sneakers (スニーカー is SNK, as "sonic" is) and a
@@ -37,7 +40,7 @@ const PAGES = {
     const kana = kanaOf(PAGES['https://www.instagram.com/p/JpPremium1/'][1]);
     for (const w of ['timberland', 'premium', 'waterproof', 'boots']) assert.ok(inKana(w, kana), w);
     // A short outline is no proof (moc is NK, and so is ナイキ), nor an outline cut across a katakana sound, nor another script.
-    for (const [w, text] of [['moc', 'ナイキ'], ['inch', 'インチ'], ['mid', 'ミッド'], ['sock', 'ソニック'], ['rand', 'ランド'], ['boots', 'ぶーつ'], ['boots', '부츠']]) assert.equal(inKana(w, kanaOf(text)), w === 'rand', `${w} in ${text}`);
+    for (const [w, text] of [['moc', 'ナイキ'], ['inch', 'インチ'], ['mid', 'ミッド'], ['sock', 'ソニック'], ['rand', 'ランド'], ['boots', 'ぶーつ']]) assert.equal(inKana(w, kanaOf(text)), w === 'rand', `${w} in ${text}`);
     assert.equal(inKana('bertl', kanaOf('ティンバーランド')), false, 'no outline the katakana does not write');
     ok('an English word is in katakana when its whole outline is, from one sound to another, and only with three consonants or more');
 
@@ -257,11 +260,11 @@ const PAGES = {
     ok('count-with-values: a bracketed count with a colon and its colours is no model number; a model before it is');
 
     // ── A whole find over recorded pages and a recorded model ──
-    let answer = null;
+    let answer = null, searchHit = null;
     const fetchImpl = async (url) => {
         const u = new URL(url), page = PAGES[`${u.origin}${u.pathname}`];
         if (u.hostname === 'api.search.brave.com') {
-            const hit = /sonic/i.test(u.searchParams.get('q') || '') ? 'https://blog.example.jp/boots/sonic3' : 'https://blog.example.jp/boots/premium';
+            const hit = searchHit || (/sonic/i.test(u.searchParams.get('q') || '') ? 'https://blog.example.jp/boots/sonic3' : 'https://blog.example.jp/boots/premium');
             return json({ web: { results: [{ title: PAGES[hit][0], url: hit, description: PAGES[hit][1].slice(0, 80) }] } });
         }
         if (u.hostname === 'search.openvibe.network') return json({ results: [] });
@@ -315,6 +318,20 @@ const PAGES = {
     const same = await s.find({ q: 'Sonic Boots 3', sources: 1, profile: 'shoe_release' });
     assert.deepEqual(same.things.map((t) => t.name), ['Sonic Boots 3'], JSON.stringify([same.things, same.gaps]));
     ok('a found page in katakana about the Sonic Boots 3 is no source for the Sonic Boots 2, and is for the 3');
+
+    // Exercise the same find entry point with only locally supplied pages and model answers.
+    planned = 'Timberland Boots';
+    answer = [boot(planned), boot('Moc Toe Mid')];
+    for (const url of ['https://fixture.example/ko/boots', 'https://fixture.example/th/boots']) {
+        const fixtureSearch = createSearch({ fetchImpl, llm, targetGuard: async () => {}, env: { SEARCH_BRAVE_KEY: 'k' }, log: quiet });
+        const given = await fixtureSearch.find({ url, sources: 0, profile: 'shoe_release' });
+        assert.deepEqual([given.things.map((t) => t.name), given.receipt.things_dropped], [[planned], 1], url + ' given');
+        searchHit = url;
+        const found = await fixtureSearch.find({ q: planned, sources: 1, profile: 'shoe_release' });
+        assert.deepEqual([found.things.map((t) => t.name), found.receipt.things_dropped], [[planned], 1], url + ' found');
+        assert.deepEqual(found.sources.map((x) => x.url), [url]);
+    }
+    ok('Hangul and Thai-only given and found pages keep the English name and drop the unrelated name');
 
     finished = true;
     console.log(`find-kana: ${pass} passed`);

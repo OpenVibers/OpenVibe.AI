@@ -21,7 +21,7 @@ const { siteOf, words } = require('./fusion');
 
 const { numberOf, moneyOf, unitOf, supportAmount, tidy, withoutPrices } = require('./find-amounts');
 const { dateOf, supportDate } = require('./find-dates');
-const { kanaOf, inKana, startBefore } = require('./find-kana');
+const { kanaOf, inKana, startBefore, nameRuns } = require('./find-kana');
 
 const flat = (s) => String(s == null ? '' : s).normalize('NFKC').toLowerCase();
 const bare = (s) => flat(s).normalize('NFD').replace(/\p{M}+/gu, '');
@@ -146,7 +146,7 @@ function namePieces(text) {
  * Whether what was given (a page's words, what a photo shows, the asker's words) names a thing: at least half of its own
  * name (not its maker's) is there, and none of its numbers meets another one in the same place ("Air Max 90" is not named
  * by "Air Max 1"; "Moc Toe Mid" is not by a post that only says "timberland"; "6-inch Premium Waterproof Boots" is not by
- * one about the Sonic × Timberland 6-inch boot). A word of the name written in katakana is there as well (find-kana.js):
+ * one about the Sonic × Timberland 6-inch boot). A word of the name written in katakana, Hangul or Thai is there as well (find-kana.js):
  * a Japanese post that writes "ウォータープルーフブーツ" says "Waterproof Boots". A price is none of its numbers: the 2 of
  * "¥2,000" is no Sonic Boots 2, nor is a count: the 2 of "（2色）" is two colours.
  */
@@ -172,7 +172,7 @@ const withoutAmounts = (raw, gap = ' ') => withoutPrices(raw, gap).replace(COUNT
 /** namePieces of a text, with null where a price was taken out. */
 const gapped = (text) => String(text || '').split(GAP).flatMap((s, k) => (k ? [null, ...namePieces(s)] : namePieces(s)));
 /**
- * A text in order for clashes: its pieces (namePieces) between katakana words, and each katakana word as one, with its
+ * A text in order for clashes: its pieces (namePieces) between loanword runs, and each run as one, with its
  * outline (kanaOf) and the number written next after it ("ソニック ブーツ 3" is sonic, then ブーツ with 3). Where a price was
  * taken out stands a word that is no word of any name, and no number is written next across it.
  */
@@ -180,7 +180,7 @@ function kanaWritten(text) {
     const t = String(text || '').normalize('NFKC').slice(0, 8000), out = [];
     const add = (s) => { for (const piece of gapped(s)) out.push(piece === null ? { kana: null, next: null } : { piece }); };
     let at = 0;
-    for (const m of t.matchAll(/[\u30a1-\u30fa\u30fc]+/gu)) {
+    for (const m of nameRuns(t)) {
         add(t.slice(at, m.index));
         at = m.index + m[0].length;
         const next = /^[^\p{L}\p{N}\ue000]*(\p{N}+)/u.exec(t.slice(at));
@@ -351,7 +351,7 @@ function agreeOn(rows, { fields, sources, agree = 2, official = [], names = [] }
  * of its numbers, prices, days, codes or addresses whole in its own words. Not by being at that address (the link given is
  * no proof of what it shows), and not by a bare number where the value is a price ("bake at 250 degrees" is no US$250).
  * A page about something else names nothing, nor one that writes another number where the name has one ("Air Max 1" for
- * "Air Max 90", "ソニック ブーツ 3" for "Sonic Boots 2"). A word of the name it writes in katakana it names, as namedBy counts it.
+ * "Air Max 90", "ソニック ブーツ 3" for "Sonic Boots 2"). A word of the name written in katakana, Hangul or Thai counts as namedBy counts it.
  * rows: what the model says of the thing, [{ field, value, cited }].
  */
 function aboutIt(name, rows, { fields, sources, cited = [] }) {
